@@ -230,6 +230,28 @@ uv run python scripts/batch_generate.py --char-dir ./assets --outfit-dir ./asset
 | 提交后运行中断 | 核对 Flow 历史和磁盘。确认需要重新提交且目标文件不存在时用 `--retry-interrupted`。 |
 | 空文件，或失败后留有文件 | 核对后将现有文件移开，再检查 `--dry-run` 的计划。 |
 
+### 从首尾帧批量生成视频（I2V）
+
+[batch_video_i2v.py](scripts/batch_video_i2v.py) 每次调用一次 `gflow video i2v`，串行生成一个 MP4。每条视频需要一张首帧，可选一张尾帧。同一批次共用 UTF-8 动作提示词。默认从首帧所在目录读取 `a.txt`，也可用 `--prompt-file` 指定。
+
+```bash
+# 单条任务预演，可省略 --end-frame 生成仅首帧视频
+uv run python scripts/batch_video_i2v.py --initial-frame start.png --end-frame end.png --dry-run --json
+
+# 目录批量预演，start/001.png 与 end/001.png 配对生成 001.mp4
+uv run python scripts/batch_video_i2v.py --initial-frame-dir ./start --end-frame-dir ./end --dry-run --json
+
+# 正式生成，每条报价上限为 10 积分
+uv run python scripts/batch_video_i2v.py --initial-frame-dir ./start --end-frame-dir ./end --max-credits 10
+
+# 查询状态
+uv run python scripts/batch_video_i2v.py --initial-frame-dir ./start --end-frame-dir ./end --status --json
+```
+
+目录模式按完整文件名（含扩展名）一一配对，缺配、多出的尾帧或重复的输出名会在提交前报错。省略 `--end-frame-dir` 时，每张首帧独立生成一段。支持 PNG、JPEG、WebP、GIF，每张最多 20 MiB。默认输出到首帧目录下的 `out-video/`，清单记录首尾帧路径。续跑时仅自动重试 `gflow` 确认未扣费的失败；轮询超时、下载失败等扣费状态不确定的失败会记为 `FAIL_UNCERTAIN`（不自动重跑，核对 Flow 历史与积分后如需重提交再使用 `--retry-uncertain`）；提交后触发内容审核也会归入审核拒绝（`--retry-moderation`）；遇到认证失效、余额不足、超出 `--max-credits` 上限或配置/参数错误时会立即中止剩余条目，未提交任务保持待运行状态；其余状态处理同上表。更改提示词、模型或输入内容做对照时，请指定新的 `--output-dir`。
+
+默认模型为 `omni-flash`，画幅为 `9:16`。可以指定 `--aspect 16:9`、`--model`、`--duration`、`--profile` 和 `--project`。`omni-1.2` 使用尾帧时最长 10 秒。正式生成可能消耗视频积分；`--max-credits` 是每条视频的报价上限。完整参数、状态表与退出码见 [docs/BATCH_VIDEO_I2V.md](docs/BATCH_VIDEO_I2V.md)（也可通过 `gflow docs batch-video-i2v` 查看）。
+
 ## 网络与地区
 
 只有在 PyPI、Chromium 下载或 Google 无法直接访问时，才需要阅读本节。gflow-cli 不会改变 Google 对地区的限制，也不能让你在 Google 未提供服务的地区使用 Flow：Google Flow 只在 Google 提供服务的地区可用，请以 Google 的官方页面[在哪些地区可以使用 Google Flow](https://support.google.com/flow/answer/16353544)为准。
