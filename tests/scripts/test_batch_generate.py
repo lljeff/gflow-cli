@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from gflow_cli.api.client import MAX_IMAGE_BYTES
 from scripts import batch_generate as batch
 
 
@@ -143,3 +144,110 @@ def test_resume_normalizes_dotdot_paths(
         == 0
     )
     assert json.loads(capsys.readouterr().out)["counts"]["done"] == 1
+
+
+def test_uppercase_png_extension_is_accepted(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "p").mkdir()
+    Image.new("RGB", (9, 16)).save(tmp_path / "C01.PNG")
+    Image.new("RGB", (9, 16)).save(tmp_path / "p" / "P1.PNG")
+    (tmp_path / "a.txt").write_text("match pose", encoding="utf-8")
+    assert batch.main(["--char-dir", str(tmp_path), "--dry-run", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["counts"]["planned"] == 1
+    assert report["items"][0]["output"] == "C02.png"
+
+
+def test_preflight_rejects_oversized_and_non_file_png(workspace: Path) -> None:
+    assert (
+        batch.main(["--char-file", str(workspace / "p"), "--pose-dir", str(workspace / "p")]) == 2
+    )
+    oversized = workspace / "big.png"
+    oversized.write_bytes((workspace / "c01.png").read_bytes())
+    with oversized.open("r+b") as f:
+        f.truncate(MAX_IMAGE_BYTES + 1)
+    assert (
+        batch.main(
+            [
+                "--char-file",
+                str(oversized),
+                "--pose-file",
+                str(workspace / "p" / "p1.png"),
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+    assert not (workspace / "out").exists()
+
+
+def test_output_dir_symlink_and_project_validation(workspace: Path) -> None:
+    real_dir = workspace / "real_chars"
+    real_dir.mkdir()
+    real_char = real_dir / "c01.png"
+    real_char.write_bytes((workspace / "c01.png").read_bytes())
+    link_dir = workspace / "links"
+    link_dir.mkdir()
+    (link_dir / "c01.png").symlink_to(real_char)
+    (link_dir / "a.txt").write_text("pose", encoding="utf-8")
+
+    # Output dir pointing at the symlinked file's real directory is rejected.
+    assert (
+        batch.main(
+            [
+                "--char-dir",
+                str(link_dir),
+                "--pose-dir",
+                str(workspace / "p"),
+                "--output-dir",
+                str(real_dir),
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+
+    # Dangling symlink --output-dir rejected in dry-run.
+    broken_out = workspace / "broken-out"
+    broken_out.symlink_to(workspace / "missing-target")
+    assert (
+        batch.main(["--char-dir", str(workspace), "--output-dir", str(broken_out), "--dry-run"])
+        == 2
+    )
+
+    # Invalid --project and blank --profile rejected in dry-run.
+    assert (
+        batch.main(
+            [
+                "--char-dir",
+                str(workspace),
+                "--project",
+                "https://flow.google.com/project/bad",
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+    assert batch.main(["--char-dir", str(workspace), "--profile", "", "--dry-run"]) == 2
+
+
+def test_output_name_nearest_aspect_and_fatal_abort(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert batch.output_name("hero", 1) == "hero1.png"
+    assert batch.output_name("c99", 1) == "c100.png"
+    assert batch.nearest_aspect(16 / 9) == "16:9"
+    assert batch.nearest_aspect(1.0) == "1:1"
+    assert batch.nearest_aspect(4 / 3) == "4:3"
+    assert batch.nearest_aspect(3 / 4) == "3:4"
+
+    calls: list[list[str]] = []
+
+    def auth_expired(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 3)
+
+    monkeypatch.setattr(subprocess, "run", auth_expired)
+    assert batch.main(["--char-dir", str(workspace)]) == 1
+    assert len(calls) == 1

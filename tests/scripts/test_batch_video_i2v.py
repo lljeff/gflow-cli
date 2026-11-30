@@ -336,6 +336,71 @@ def test_resume_and_status_normalize_dotdot_paths(
     assert len(calls) == 1
 
 
+def test_preflight_validation_edge_cases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    start = frame(tmp_path / "start" / "001.png")
+    end = frame(tmp_path / "end" / "001.png")
+    (start.parent / "a.txt").write_text("slow pan", encoding="utf-8")
+
+    # Mixing single-file and directory flags.
+    assert video.main(["--initial-frame", str(start), "--end-frame-dir", str(end.parent)]) == 2
+    assert video.main(["--initial-frame-dir", str(start.parent), "--end-frame", str(end)]) == 2
+
+    # Negative --max-credits.
+    assert video.main(["--initial-frame", str(start), "--max-credits", "-1", "--dry-run"]) == 2
+
+    # Invalid --project and empty --profile caught during --dry-run.
+    assert (
+        video.main(
+            [
+                "--initial-frame",
+                str(start),
+                "--project",
+                "https://flow.google.com/project/abc",
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+    assert video.main(["--initial-frame", str(start), "--profile", "  ", "--dry-run"]) == 2
+
+    # Dangling symlink --output-dir caught during --dry-run.
+    broken_out = tmp_path / "broken-out"
+    broken_out.symlink_to(tmp_path / "does-not-exist")
+    assert (
+        video.main(["--initial-frame", str(start), "--output-dir", str(broken_out), "--dry-run"])
+        == 2
+    )
+
+    # Human-readable dry-run reports "jobs", not "combinations".
+    capsys.readouterr()
+    assert video.main(["--initial-frame", str(start), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "1 jobs, 1 planned" in out
+
+    # Stem collision in directory mode fails before creating output dir.
+    frame(tmp_path / "start" / "001.jpg")
+    assert video.main(["--initial-frame-dir", str(start.parent), "--dry-run"]) == 2
+    assert not (start.parent / "out-video").exists()
+
+
+def test_manifest_rejects_end_frame_change_in_same_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = frame(tmp_path / "a.png")
+    end = frame(tmp_path / "b.png")
+    (tmp_path / "a.txt").write_text("slow pan", encoding="utf-8")
+
+    def run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        Path(cmd[cmd.index("--out-file") + 1]).write_bytes(b"ok video")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"status": "ok"}')
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert video.main(["--initial-frame", str(start)]) == 0
+    assert video.main(["--initial-frame", str(start), "--end-frame", str(end), "--status"]) == 2
+
+
 def test_multi_clip_pairs_and_checks_whole_batch(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

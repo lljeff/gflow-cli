@@ -144,7 +144,7 @@ def batch(args: argparse.Namespace) -> int:
     if args.max_credits is not None and args.max_credits < 0:
         raise ValueError("--max-credits must be nonnegative")
     base = args.initial_frame.parent if args.initial_frame else args.initial_frame_dir
-    out = (args.output_dir or base / "out-video").resolve()
+    out = runner.resolve_output_dir(args.output_dir, base / "out-video")
     jobs = asyncio.run(make_jobs(args, out))
     return runner.run_batch(
         args,

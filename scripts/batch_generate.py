@@ -18,6 +18,7 @@ import struct
 import sys
 from pathlib import Path
 
+from gflow_cli.api.client import MAX_IMAGE_BYTES
 from gflow_cli.image_batch import ALLOWED_ASPECT_RATIOS, ALLOWED_MODELS, DEFAULT_MODEL
 
 if __package__:
@@ -39,7 +40,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt-file", type=Path, help="UTF-8 prompt (default: BASE/a.txt)")
     p.add_argument("--output-dir", type=Path, help="Destination (default: BASE/out)")
     p.add_argument("--profile", help="gflow profile")
-    p.add_argument("--project", help="Existing Flow project ID for every combination")
+    p.add_argument(
+        "--project",
+        help="Existing Flow project ID to reuse across combinations (avoids re-uploading refs)",
+    )
     p.add_argument("--model", choices=ALLOWED_MODELS, default=DEFAULT_MODEL)
     p.add_argument(
         "--aspect", choices=ALLOWED_ASPECT_RATIOS, help="Default: nearest character aspect"
@@ -52,7 +56,7 @@ def pngs(files: list[Path] | None, directory: Path) -> list[Path]:
     paths = files or sorted(
         p
         for p in directory.iterdir()
-        if p.suffix == ".png" and not p.name.startswith(".") and p.is_file()
+        if p.suffix.lower() == ".png" and not p.name.startswith(".") and p.is_file()
     )
     if not paths:
         raise ValueError(f"No PNG files in {directory}")
@@ -60,6 +64,14 @@ def pngs(files: list[Path] | None, directory: Path) -> list[Path]:
 
 
 def png_ratio(path: Path) -> float:
+    if not path.is_file():
+        raise ValueError(f"Expected a local PNG file: {path}")
+    size = path.stat().st_size
+    if size > MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"Image too large ({size / 1_048_576:.1f} MiB > "
+            f"{MAX_IMAGE_BYTES // 1_048_576} MiB limit): {path}"
+        )
     with path.open("rb") as f:
         header = f.read(24)
     if len(header) != 24 or header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
@@ -95,7 +107,7 @@ def make_jobs(args: argparse.Namespace, base: Path, out: Path) -> list[runner.Jo
         else []
     )
     dimensions = {p: png_ratio(p) for p in set(chars + poses + outfits)}
-    if any(p.parent.resolve() == out for p in dimensions):
+    if any(out in {p.parent.resolve(), p.resolve().parent} for p in dimensions):
         raise ValueError("Choose an output directory separate from the input directories")
     jobs: list[runner.Job] = []
     seen: set[str] = set()
@@ -146,7 +158,7 @@ def command(job: runner.Job, prompt: str, args: argparse.Namespace) -> list[str]
 
 def batch(args: argparse.Namespace) -> int:
     base = args.char_file[0].parent if args.char_file else args.char_dir or Path.cwd()
-    out = (args.output_dir or base / "out").resolve()
+    out = runner.resolve_output_dir(args.output_dir, base / "out")
     jobs = make_jobs(args, base, out)
     return runner.run_batch(args, base, out, jobs, command)
 

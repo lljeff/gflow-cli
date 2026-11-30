@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -33,6 +34,17 @@ RESULTS = {"STARTED", "OK", "FAIL", "FAIL_MODERATION", "FAIL_UNCERTAIN"}
 # Batch-wide terminal exit codes (CLI usage, auth, config/lock, model/host, credits/cap):
 # continuing the loop with the same flags and account would only repeat the failure.
 FATAL_EXIT_CODES = frozenset({2, 3, 8, 11, 12, 13, 14, 17, 18, 24, 36, 37, 38, 39, 45})
+PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
+
+
+def resolve_output_dir(output_dir: Path | None, default: Path) -> Path:
+    raw = output_dir or default
+    if raw.is_symlink() and not raw.is_dir():
+        raise ValueError(f"Expected output directory: {raw}")
+    out = raw.resolve()
+    if out.exists() and not out.is_dir():
+        raise ValueError(f"Expected output directory: {out}")
+    return out
 
 
 def add_resume_options(p: argparse.ArgumentParser, *, allow_uncertain: bool = False) -> None:
@@ -185,6 +197,10 @@ def run_batch(
     *,
     check_charged: bool = False,
 ) -> int:
+    if args.profile is not None and not args.profile.strip():
+        raise ValueError("--profile must be nonempty")
+    if args.project is not None and not PROJECT_ID_RE.fullmatch(args.project):
+        raise ValueError("--project must be 1-128 chars of letters, digits, or hyphens")
     manifest = out / "batch_manifest.tsv"
     fields = (*jobs[0].mapping(), "status", "exit_code")
     prompt = ""
@@ -229,7 +245,7 @@ def run_batch(
                     print(
                         f"{item['action']:4} {item['state']:20} {item['output']}  {item['aspect']}"
                     )
-                print(f"{len(jobs)} combinations, {len(pending)} planned, output: {out}")
+                print(f"{len(jobs)} jobs, {len(pending)} planned, output: {out}")
             return 0
         if not pending:
             print(f"No jobs to run. Use --status to inspect {out}", file=sys.stderr)

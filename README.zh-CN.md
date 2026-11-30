@@ -218,7 +218,7 @@ uv run python scripts/batch_generate.py --char-dir ./assets --outfit-dir ./asset
 uv run python scripts/batch_generate.py --char-dir ./assets --outfit-dir ./assets/o --status --json
 ```
 
-每组按人物、动作、服装顺序传给 `gflow image i2i`，同一批串行生成。正式执行需要已登录的 Flow profile。可用 `--profile NAME` 和 `--project ID` 指定账号配置和现有项目，`--model` 选择模型。默认根据人物图长宽比选择最接近的 Flow 画幅，也可显式传 `--aspect 3:4`。需要指定顺序时可重复传 `--char-file`、`--pose-file` 或 `--outfit-file`。
+每组按人物、动作、服装顺序传给 `gflow image i2i`，同一批串行生成。正式执行需要已登录的 Flow profile。可用 `--profile NAME` 和 `--project ID` 指定账号配置和现有项目（多组合批处理建议传 `--project ID`，以复用同一个项目并避免重复上传相同参考图），`--model` 选择模型。单张 PNG 上限为 20 MiB。默认根据人物图长宽比选择最接近的 Flow 画幅，也可显式传 `--aspect 3:4`。需要指定顺序时可重复传 `--char-file`、`--pose-file` 或 `--outfit-file`。
 
 目录模式按文件名排序，每个人物先遍历动作，同一动作内遍历服装。例如人物 `c01.png` 配两种动作和两套服装，将依次写出 `out/c02.png` 至 `out/c05.png`。素材映射、子进程退出码和结果保存在 `out/batch_manifest.tsv`。调整模型、画幅、提示词或替换同名素材做对照实验时，请给每组实验指定独立的 `--output-dir`。
 
