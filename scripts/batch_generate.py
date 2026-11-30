@@ -127,6 +127,7 @@ def make_jobs(args: argparse.Namespace, base: Path, out: Path) -> list[runner.Jo
                         "pose": str(pose.resolve()),
                         "outfit": str(outfit.resolve()) if outfit else "",
                     },
+                    alt_suffixes=(".jpg", ".jpeg", ".webp"),
                 )
             )
     return jobs

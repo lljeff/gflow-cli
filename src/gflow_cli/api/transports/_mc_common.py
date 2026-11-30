@@ -384,8 +384,8 @@ FRAME_PICKER_OPEN_S = 8.0
 #: twice within 8 s and listed it on the third search. Each attempt reopens the popover.
 FRAME_SEARCH_ATTEMPTS = 3
 FRAME_SEARCH_RETRY_PAUSE_S = 2.0
-#: ``maseQ`` answered in 1–3 s for a 120 KB PNG; a 20 MB file on a slow link needs more.
-FRAME_UPLOAD_S = 60.0
+#: ``maseQ`` answered in 1–3 s for a 120 KB PNG; a multi-MB file on a slow proxy link needs more.
+FRAME_UPLOAD_S = 180.0
 #: The picker's own confirm ("Add to prompt"). Anchored on the class, never the label —
 #: the copy is translated on this host. Measured on the FRAMES entry into the picker on
 #: 2026-09-13 (``scripts/dev/spike_frames_picker_confirm.py``): present, visible and

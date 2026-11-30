@@ -251,3 +251,36 @@ def test_output_name_nearest_aspect_and_fatal_abort(
     monkeypatch.setattr(subprocess, "run", auth_expired)
     assert batch.main(["--char-dir", str(workspace)]) == 1
     assert len(calls) == 1
+
+
+def test_jpg_rewritten_output_counts_as_ok_and_resumes(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["--char-dir", str(workspace), "--pose-file", str(workspace / "p/p1.png")]
+    calls: list[list[str]] = []
+
+    def generate_jpg(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cmd)
+        requested = Path(cmd[cmd.index("--out-file") + 1])
+        # Flow returns JPEG bytes; gflow rewrites --out-file *.png -> *.jpg.
+        Image.new("RGB", (9, 16)).save(requested.with_suffix(".jpg"), format="JPEG")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", generate_jpg)
+    assert batch.main(args) == 0
+    assert len(calls) == 1
+    with (workspace / "out" / "batch_manifest.tsv").open(encoding="utf-8", newline="") as f:
+        row = list(csv.DictReader(f, delimiter="\t"))[-1]
+    assert (row["status"], row["exit_code"]) == ("OK", "0")
+
+    # Resume skips already-generated .jpg output without re-running.
+    assert batch.main(args) == 0
+    assert len(calls) == 1
+    capsys.readouterr()
+    assert batch.main([*args, "--status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["counts"]["done"] == 1
+
+    # Symlink on alternate extension is still rejected.
+    (workspace / "out" / "c02.jpg").unlink()
+    (workspace / "out" / "c02.jpg").symlink_to(workspace / "c01.png")
+    assert batch.main([*args, "--status"]) == 2

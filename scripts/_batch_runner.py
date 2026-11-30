@@ -25,9 +25,29 @@ class Job:
     output: Path
     aspect: str
     inputs: dict[str, str]
+    alt_suffixes: tuple[str, ...] = ()
 
     def mapping(self) -> dict[str, str]:
         return {"output": self.output.name, **self.inputs, "aspect": self.aspect}
+
+    def output_candidates(self) -> tuple[Path, ...]:
+        seen = {self.output.suffix.lower()}
+        candidates = [self.output]
+        for suffix in self.alt_suffixes:
+            if suffix.lower() not in seen:
+                seen.add(suffix.lower())
+                candidates.append(self.output.with_suffix(suffix))
+        return tuple(candidates)
+
+
+def existing_output(job: Job) -> Path | None:
+    found: Path | None = None
+    for candidate in job.output_candidates():
+        if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
+            raise ValueError(f"Expected a regular output file: {candidate}")
+        if candidate.is_file() and found is None:
+            found = candidate
+    return found
 
 
 RESULTS = {"STARTED", "OK", "FAIL", "FAIL_MODERATION", "FAIL_UNCERTAIN"}
@@ -89,12 +109,11 @@ def state(job: Job, row: dict[str, str]) -> str:
         raise ValueError(
             f"{job.output.name} already maps to different inputs. Use a separate output directory."
         )
-    if job.output.is_symlink() or (job.output.exists() and not job.output.is_file()):
-        raise ValueError(f"Expected a regular output file: {job.output}")
+    actual = existing_output(job)
     if row.get("status") == "STARTED":
         return "interrupted"
-    if job.output.is_file():
-        if job.output.stat().st_size == 0:
+    if actual is not None:
+        if actual.stat().st_size == 0:
             return "empty_file"
         return "done" if row.get("status") in (None, "OK") else "failed_with_file"
     return {
@@ -106,15 +125,16 @@ def state(job: Job, row: dict[str, str]) -> str:
 
 
 def should_run(job: Job, status: str, args: argparse.Namespace) -> bool:
+    has_output = existing_output(job) is not None
     return (
         status in {"pending", "failed"}
         or (status == "ok_missing_on_disk" and args.rerun_missing)
         or (status == "moderation_blocked" and args.retry_moderation)
-        or (status == "interrupted" and args.retry_interrupted and not job.output.exists())
+        or (status == "interrupted" and args.retry_interrupted and not has_output)
         or (
             status == "uncertain_failure"
             and bool(getattr(args, "retry_uncertain", False))
-            and not job.output.exists()
+            and not has_output
         )
     )
 
@@ -180,10 +200,11 @@ def generate(
     if code < 0 or code == 130:
         # The child may have submitted the request before it was interrupted.
         raise KeyboardInterrupt
-    success = code == 0 and job.output.is_file() and job.output.stat().st_size > 0
+    actual = existing_output(job)
+    success = code == 0 and actual is not None and actual.stat().st_size > 0
     result = "OK" if success else _classify_failure(code, stdout, check_charged=check_charged)
     record(manifest, job, result, code)
-    print(f"{result} {job.output}", file=sys.stderr)
+    print(f"{result} {actual or job.output}", file=sys.stderr)
     return success, code
 
 
