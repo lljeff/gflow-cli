@@ -206,7 +206,7 @@ gflow character create --project <project-id> --name "Aria" --face-prompt "..." 
 >
 > 从 PyPI 安装（`uv tool install gflow-cli`）不受影响，因为发布的版本范围有上限。可以用 `uv tool run --from gflow-cli python -c "import importlib.metadata as m; print(m.version('playwright'))"` 查看实际安装的版本。
 
-完整的 10 分钟入门指南（包括故障排除和多账号配置）见 **[USER_GUIDE：Journey 1](docs/USER_GUIDE.md#journey-1--first-time-setup-10-minutes)**。
+完整的 10 分钟入门指南（包括故障排除和多账号配置）见 **[USER_GUIDE：Journey 1](docs/USER_GUIDE.md#journey-1--first-time-setup-10-minutes)**；从 0 到生成图片的精简步骤见 **[docs/QUICKSTART_IMAGE.md](docs/QUICKSTART_IMAGE.md)**（也可通过 `gflow docs quickstart-image` 查看）。
 
 ### 用本地人物和动作图批量生成图片
 
