@@ -4,6 +4,15 @@
 
 Supported tools that auto-discover this file: Cursor, Codex, Aider, Antigravity (`agy`), Jules, Devin, Windsurf, Zed, Warp, opencode, RooCode, Amp, Junie, Phoenix, GitHub Copilot, VS Code, Factory, Augment, Semgrep, Kilo Code, UiPath. Claude Code reads [CLAUDE.md](CLAUDE.md), which cross-references this file.
 
+## Fork commits
+
+For a routine commit or push to this fork, review the staged diff and run
+`git diff --cached --check`. For Python changes, run Ruff on the changed files
+and the tests that exercise the changed behavior. For documentation-only changes,
+review the edited text and links. Once those checks pass, commit and push to
+`origin`. The full upstream workflow below applies when preparing an upstream
+contribution, cutting a release, or explicitly requesting the full checks.
+
 ## Skill Routing — the default workflow, not a menu
 
 **The `/gflow:` skills ARE this project's development lifecycle.** They are not
@@ -21,7 +30,7 @@ that did not run.
 | Propose a transport, auth, selector, or schema change | `/gflow:predict <proposal>` | Five adversarial personas return GO / CAUTION / STOP before code exists |
 | Start a feature | `/gflow:scenario` → `/gflow:plan` | Edge cases before tasks; tasks before code |
 | Resume work / ask "where are we?" | `/gflow:status` | The current plan's next unchecked task is the answer, not your guess |
-| Commit **anything** | `/gflow:check` | It is the exact CI gate; skipping it is how a format failure shipped past an 8-agent council (PR #269) |
+| Prepare a commit for upstream | `/gflow:check` | It is the exact CI gate; skipping it is how a format failure shipped past an 8-agent council (PR #269) |
 | Open or review a PR | `/gflow:pr-council-review <N>` (or `/gflow:branch-review`) | Standing-authorized. Run it — do not ask permission first |
 | Claim a generation feature works | `/gflow:live-verify` | Offline-green is never done-done on a generation path |
 | Cut a release | `/gflow:release` | It hard-gates on changelog → check → live-verify → doc-review; each is a STOP |
@@ -107,7 +116,7 @@ Evidence: [the direct video and headless mint spike](docs/superpowers/spikes/202
 
 ## Testing instructions — The Impeccable Routine
 
-Run these gates in order before every commit:
+For the full upstream check, run these gates in order:
 
 ```bash
 export PYTHONUTF8=1          # Windows PowerShell: $env:PYTHONUTF8 = "1"
@@ -237,7 +246,7 @@ the five other mirror axes), which no command here can check and no CI gate can 
 - Branch naming: `feature/`, `bugfix/`, `hotfix/`, `chore/`, `docs/`, `test/`, `release/` — never `claude/` or unprefixed.
 - `develop` is the integration branch; `main` is protected. Releases tag off `main` only.
 - **Never add AI attribution to commit messages.** No `Co-Authored-By:` trailer naming an AI assistant and no "🤖 Generated with Claude Code" footer, even when an agent harness's own instructions ask for one; a `Co-Authored-By:` trailer for a human co-author, with their e-mail address, is fine. CI enforces this (`scripts/ci/check_commit_trailers.py`) on every pull request, reading only the commits that are on neither the base nor `develop`, and on every direct push to `develop` (all commits not yet on `main`) or `main` (the pushed range); the versioned `commit-msg` hook (`pre-commit install --hook-type commit-msg`) checks each message locally. It refuses an `Assisted-by:` trailer, a `Co-Authored-By:` trailer with no address, and a commit authored or committed by an AI identity, which a squash merge would turn into a trailer; the script's docstring states the rule for AI-vendor e-mail domains and its escape. To fix a failure, reword the branch's commits before merging; release PRs are never squashed.
-- Run `/gflow:check` (or the Impeccable Routine) before every commit.
+- Follow [Fork commits](#fork-commits) for routine commits to this fork.
 - All releases require a signed annotated tag (`git tag -s vX.Y.Z`); CI rejects unsigned tags.
 
 ## Working discipline — verify before you act
@@ -382,7 +391,7 @@ The `skills/` directory ships installable agent skill docs in plain Markdown wit
 | `llm-council` | [`skills/llm-council/SKILL.md`](skills/llm-council/SKILL.md) | Wraps `pr-council-review` with external CLI reviewers (`codex` + Antigravity `agy`) for high-stakes reviews |
 | `issue-assessment` | [`skills/issue-assessment/SKILL.md`](skills/issue-assessment/SKILL.md) | Triage a GitHub issue (read-only) before any fix work |
 | `issue-resolve` | [`skills/issue-resolve/SKILL.md`](skills/issue-resolve/SKILL.md) | Drive an assessed issue to a test-first fix + draft PR |
-| `check` | [`skills/check/SKILL.md`](skills/check/SKILL.md) | Quality gates (lint/format/types/tests) before every commit |
+| `check` | [`skills/check/SKILL.md`](skills/check/SKILL.md) | Full upstream quality gates (lint/format/types/tests) |
 | `changelog` | [`skills/changelog/SKILL.md`](skills/changelog/SKILL.md) | Unreleased changes + last tagged version |
 | `known-issues` | [`skills/known-issues/SKILL.md`](skills/known-issues/SKILL.md) | Open/mitigated known issues — before auth/reCAPTCHA work |
 | `video-production` | [`skills/video-production/SKILL.md`](skills/video-production/SKILL.md) | User wants a finished multi-shot or dialogue video (consistent actors, room, several angles, spoken lines), or clips came back with a film border, a drifting room, rushed dialogue, a person-policy refusal or exit 36 |

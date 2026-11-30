@@ -2,12 +2,13 @@
 name: check
 version: "1.0"
 description: >
-  Auto-fix lint and formatting, then report types and tests. Run before every commit.
+  Auto-fix lint and formatting, then report types and tests. Use for full upstream checks.
 ---
 
 # `/gflow:check` — Quality gates
 
-Run in order. Stop and report if a step fails after the fix pass.
+Routine commits and pushes to this fork follow [Fork commits](../../AGENTS.md#fork-commits).
+For a full check, run the steps below in order. Stop and report if a step fails after the fix pass.
 
 ## Steps
 

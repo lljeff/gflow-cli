@@ -209,7 +209,11 @@ cost table, and run commands.
 
 `uv run pytest --cov=gflow_cli --cov-fail-under=80` enforces the floor. Don't merge below it.
 
-## Quality gates (run before commit)
+## Commit checks
+
+For routine commits to this fork, follow [Fork commits](AGENTS.md#fork-commits).
+
+### Full upstream quality gates
 
 Prefer the skill — [`skills/check/SKILL.md`](skills/check/SKILL.md) (`/gflow:check` in
 Claude Code, `$gflow:check` in Codex) — because it also carries the step 1b CLI↔MCP mirror

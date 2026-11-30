@@ -35,7 +35,7 @@ it yet" is not a reachable state.
    - Touching auth or reCAPTCHA → `/gflow:known-issues`
    - Referencing a saved asset (`@Name` mention vs `--ref`/`--reference-entity`) → [docs/REFERENCE_STRATEGIES.md](docs/REFERENCE_STRATEGIES.md)
    - Cutting a release → `/gflow:release`
-   - Before any commit → `/gflow:check`
+   - Before a fork commit → [Fork commits](AGENTS.md#fork-commits). For upstream checks → `/gflow:check`
 
 ## Claude-Code-specific
 
