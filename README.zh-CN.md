@@ -208,6 +208,28 @@ gflow character create --project <project-id> --name "Aria" --face-prompt "..." 
 
 完整的 10 分钟入门指南（包括故障排除和多账号配置）见 **[USER_GUIDE：Journey 1](docs/USER_GUIDE.md#journey-1--first-time-setup-10-minutes)**。
 
+### 用本地人物和动作图批量生成图片
+
+在源码仓库根目录运行 [batch_generate.py](scripts/batch_generate.py)。人物 PNG 放在素材目录顶层，动作 PNG 放在其 `p/` 子目录，共用的 UTF-8 提示词写入 `a.txt`。下面的示例还从 `o/` 读取服装图。省略 `--outfit-dir` 即可只组合人物和动作。
+
+```bash
+uv run python scripts/batch_generate.py --char-dir ./assets --outfit-dir ./assets/o --dry-run --json
+uv run python scripts/batch_generate.py --char-dir ./assets --outfit-dir ./assets/o
+uv run python scripts/batch_generate.py --char-dir ./assets --outfit-dir ./assets/o --status --json
+```
+
+每组按人物、动作、服装顺序传给 `gflow image i2i`，同一批串行生成。正式执行需要已登录的 Flow profile。可用 `--profile NAME` 和 `--project ID` 指定账号配置和现有项目，`--model` 选择模型。默认根据人物图长宽比选择最接近的 Flow 画幅，也可显式传 `--aspect 3:4`。需要指定顺序时可重复传 `--char-file`、`--pose-file` 或 `--outfit-file`。
+
+目录模式按文件名排序，每个人物先遍历动作，同一动作内遍历服装。例如人物 `c01.png` 配两种动作和两套服装，将依次写出 `out/c02.png` 至 `out/c05.png`。素材映射、子进程退出码和结果保存在 `out/batch_manifest.tsv`。调整模型、画幅、提示词或替换同名素材做对照实验时，请给每组实验指定独立的 `--output-dir`。
+
+| 再次执行时看到的状态 | 处理方式 |
+|---|---|
+| 已有非空成品 | 自动跳过。历史成功但文件已删除时用 `--rerun-missing` 补跑。 |
+| 普通失败且没有成品 | 下次运行重新提交。 |
+| 内容审核拒绝 | 调整素材或提示词后用 `--retry-moderation` 重试。 |
+| 提交后运行中断 | 核对 Flow 历史和磁盘。确认需要重新提交且目标文件不存在时用 `--retry-interrupted`。 |
+| 空文件，或失败后留有文件 | 核对后将现有文件移开，再检查 `--dry-run` 的计划。 |
+
 ## 网络与地区
 
 只有在 PyPI、Chromium 下载或 Google 无法直接访问时，才需要阅读本节。gflow-cli 不会改变 Google 对地区的限制，也不能让你在 Google 未提供服务的地区使用 Flow：Google Flow 只在 Google 提供服务的地区可用，请以 Google 的官方页面[在哪些地区可以使用 Google Flow](https://support.google.com/flow/answer/16353544)为准。
