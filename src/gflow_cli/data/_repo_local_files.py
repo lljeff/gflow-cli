@@ -9,6 +9,7 @@ Moved out of ``repository.py`` unchanged.
 from __future__ import annotations
 
 import dataclasses
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any, cast
@@ -24,6 +25,34 @@ from gflow_cli.data.models import (
     SeedImage,
 )
 from gflow_cli.errors import DataIntegrityError
+
+
+def _decode_character_metadata(raw: str | bytes | bytearray | None) -> dict[str, object]:
+    if not raw:
+        return {}
+    try:
+        return cast("dict[str, object]", json.loads(raw))
+    except (ValueError, TypeError):
+        return {}
+
+
+def _string_values(meta: dict[str, object], key: str) -> list[str]:
+    return list(cast("list[str]", meta.get(key) or []))
+
+
+def _slot_paths(meta: dict[str, object]) -> dict[str, str]:
+    raw_paths = meta.get("slot_paths")
+    if not isinstance(raw_paths, dict):
+        return {}
+    raw_map: dict[object, object] = raw_paths  # type: ignore[assignment]
+    return {k: v for k, v in raw_map.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _optional_string_values(meta: dict[str, object], key: str) -> list[str | None]:
+    raw = meta.get(key)
+    if not isinstance(raw, list):
+        return []
+    return [value if isinstance(value, str) else None for value in cast("list[object]", raw)]
 
 
 class LocalFilesRepo(RepositoryBase):
@@ -259,37 +288,37 @@ class LocalFilesRepo(RepositoryBase):
         Returns ``None`` when no incomplete row exists for the given project
         and character name.
         """
-        import json as _json
-
-        row = self._store.conn.execute(
+        rows = self._store.conn.execute(
             """
-            SELECT id, flow_operation_id, metadata_json
+            SELECT id, flow_operation_id, metadata_json,
+                   json_extract(metadata_json, '$.name') AS name
             FROM operations
             WHERE flow_project_id = ?
               AND mode = 'character'
               AND status = 'started'
-              AND json_extract(metadata_json, '$.name') = ?
-              AND COALESCE(json_extract(metadata_json, '$.source'), '') != 'files'
+              AND json_extract(metadata_json, '$.source') IS NULL
             ORDER BY started_at DESC
-            LIMIT 1
             """,
-            (flow_project_id, name),
-        ).fetchone()
+            (flow_project_id,),
+        ).fetchall()
+        # A row stored before #1808 kept the name as typed; the saga now strips it with
+        # str.strip(), so compare with the same rule (SQLite's trim knows no Unicode spaces).
+        wanted = name.strip()
+        row = next(
+            (r for r in rows if isinstance(r["name"], str) and r["name"].strip() == wanted), None
+        )
         if row is None:
             return None
-        meta: dict[str, object] = {}
-        if row["metadata_json"]:
-            try:
-                meta = _json.loads(row["metadata_json"])
-            except (ValueError, TypeError):
-                meta = {}
-        workflow_ids: list[str] = list(meta.get("workflow_ids") or [])  # type: ignore[arg-type]
-        primary_media_ids: list[str] = list(meta.get("primary_media_ids") or [])  # type: ignore[arg-type]
+        meta = _decode_character_metadata(row["metadata_json"])
         return {
             "row_id": str(row["id"]),
             "entity_id": str(row["flow_operation_id"]),
-            "workflow_ids": workflow_ids,
-            "primary_media_ids": primary_media_ids,
+            "workflow_ids": _string_values(meta, "workflow_ids"),
+            "primary_media_ids": _string_values(meta, "primary_media_ids"),
+            "download_failed_slots": _string_values(meta, "download_failed_slots"),
+            "slot_paths": _slot_paths(meta),
+            "slot_models": _optional_string_values(meta, "slot_models"),
+            "slot_timestamps": _optional_string_values(meta, "slot_timestamps"),
         }
 
     def _row_to_seed_image(self, row: Any) -> SeedImage | None:

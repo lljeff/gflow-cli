@@ -8,22 +8,33 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, cast
 
-from pydantic import Field
+import click
+import structlog
+from pydantic import Field, ValidationError
 
-from gflow_cli._cli_helpers import upscale_route
+from gflow_cli._cli_helpers import image_upscale_route, resolve_tool_specs, upscale_route
 from gflow_cli.api.generation_route import Route
 from gflow_cli.api.submit_policy import VisibilitySetting
 from gflow_cli.config import UiMode
 from gflow_cli.data.models import AssetLookup
-from gflow_cli.errors import outcome_members
+from gflow_cli.error_docs import mcp_docs_pointer
+from gflow_cli.errors import NextAction, outcome_members
+from gflow_cli.tools.invocation import ToolInvocation
+from gflow_cli.tools.registry import tool_names
+
+log = structlog.get_logger()
 
 _BAD_PARAM_TYPE = "https://gflow-cli.dev/errors/bad-parameter"
 
 
-def bad_param(title: str, detail: str) -> dict[str, Any]:
-    """Build the standard RFC 9457 bad-parameter (400) error envelope."""
+def bad_param(
+    title: str, detail: str, *, errors: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Build the standard RFC 9457 bad-parameter (400) error envelope.
+
+    ``errors`` (#1808) lists each violation as ``{field, rule, limit}``."""
     return {
         "status": "error",
         "error": {
@@ -31,7 +42,33 @@ def bad_param(title: str, detail: str) -> dict[str, Any]:
             "title": title,
             "status": 400,
             "detail": detail,
+            "docs": mcp_docs_pointer(_BAD_PARAM_TYPE),
             **outcome_members("no", "fix_input"),
+            **({"errors": errors} if errors else {}),
+        },
+    }
+
+
+def profile_error(
+    slug: str,
+    title: str,
+    detail: str,
+    *,
+    next_action: NextAction,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build an MCP profile-resolution error envelope with ``docs`` attached."""
+    problem_type = f"https://gflow-cli.dev/errors/{slug}"
+    return {
+        "status": "error",
+        "error": {
+            "type": problem_type,
+            "title": title,
+            "status": 400,
+            "detail": detail,
+            "docs": mcp_docs_pointer(problem_type),
+            **(extra or {}),
+            **outcome_members("no", next_action),
         },
     }
 
@@ -45,9 +82,9 @@ BrowserVisibilityParam = Annotated[
             "'auto' (the default): shapes the direct path can send run with a headless "
             "browser that only mints the reCAPTCHA token, and a refusal Flow did not charge "
             "is retried once from a new headless browser; shapes it cannot send open a "
-            "visible browser, except the Flow UI shapes measured headless (a video extend on "
-            "flow.google.com, a capped text-to-video of an explicit measured key, an r2v "
-            "from one local reference image). 'headed' "
+            "visible browser, except the Flow UI shapes that run headless, listed with "
+            "their conditions in gflow://docs/browser-modes. "
+            "'headed' "
             "always shows the window. 'headless' also runs other Flow UI shapes headless, "
             "which is unsupported. "
             "Case-insensitive; any other value is a 400."
@@ -71,8 +108,12 @@ def visibility_setting(value: str | None) -> VisibilitySetting | None:
     return VisibilitySetting(value) if value else None
 
 
-def path_fields(asset: AssetLookup | None) -> dict[str, Any]:
-    """Which path produced a result, as the CLI's ``--json`` reports it (Task 17)."""
+def path_fields(asset: AssetLookup | None, provider: object = None) -> dict[str, Any]:
+    """Which path produced a result, as the CLI's ``--json`` reports it (Task 17).
+
+    ``provider`` is the queued task's: a completed run can have no catalog row."""
+    if provider == "gemini":  # the API answered; no browser, no Flow route
+        return {"route": "api", "visibility": None, "retried": False, "provider": "gemini"}
     if asset is None:
         return {"route": None, "visibility": None, "retried": False}
     meta = asset.metadata_json
@@ -175,10 +216,78 @@ def build_video_payload(inputs: VideoPayloadInputs) -> dict[str, Any]:
 def upscale_route_for(
     settings: Any, profile_dir: Path, media_id: str, scale: str, kind: str
 ) -> Route:
-    """The route an upscale takes: a video upscale routes on its local catalog row (no network
-    read); an image upscale drives the Flow UI. ``upscale_visibility`` decides the launch."""
+    """The route an upscale takes, with no network read: a video upscale routes on its local
+    catalog row, an image upscale on the settings. ``upscale_visibility`` decides the launch."""
     if kind != "video":
-        return Route.UI
+        return image_upscale_route(scale)
     from gflow_cli.api._flow_media_edit import upscale_catalog_row  # noqa: PLC0415
 
     return upscale_route(scale, upscale_catalog_row(settings, profile_dir, media_id))
+
+
+def adapt_tools(
+    tools: list[dict[str, Any]] | None, *, category: Literal["image", "video"]
+) -> tuple[str, ...] | dict[str, Any]:
+    """Validate + adapt MCP ``tools`` items to CLI specs, never echoing input."""
+    if not tools:
+        return ()
+    tool_names()  # a broken user tool file is a configuration error even if an item is misshapen
+    specs: list[str] = []
+    for index, item in enumerate(tools):
+        try:
+            spec = ToolInvocation.model_validate(item).to_spec()
+            resolve_tool_specs((spec,), category=category)  # the CLI's pre-network checks
+            specs.append(spec)
+        except click.UsageError:
+            # The message quotes the agent's own names, so only the index goes back (#1831).
+            log.warning("mcp.tool.unknown_tool", index=index, category=category)
+            msg = (
+                f"Item {index} in 'tools' names a tool, option or style that does not exist "
+                f"for {category} generation; gflow_list_tools lists tools, options and styles."
+            )
+            return _invalid_tools(msg, rule="registered")
+        except ValidationError as exc:
+            errors = exc.errors(include_input=False, include_context=False)
+            errs = [{"type": e["type"], "loc": list(e["loc"][:1])} for e in errors]
+            log.warning("mcp.tool.invalid_tools", index=index, errors=errs)
+            reason = next(
+                (e["msg"] for e in errors if e["type"] in ("invalid_panels", "invalid_option")),
+                "each item must be {'name': <slug>, 'options': {k: v}}.",
+            )
+            msg = f"Item {index} in 'tools' is invalid: {reason}"
+            return _invalid_tools(msg, rule="schema")
+    return tuple(specs)
+
+
+def _checkpoint_media_ids(cp: dict[str, Any]) -> list[str]:
+    if cp.get("catalog_operation_id") is not None:
+        return []
+    raw_ids = cp.get("media_ids")
+    if not isinstance(raw_ids, list):
+        return []
+    str_ids = [mid for mid in cast("list[object]", raw_ids) if isinstance(mid, str)]
+    return str_ids if len(str_ids) > 1 else []
+
+
+def task_output_assets(
+    repo: Any, profile: str, flow_media_id: str, task_type: str, cp: dict[str, Any]
+) -> list[AssetLookup]:
+    """Resolve completed task assets in submission order, honoring multi-id checkpoints."""
+    catalog_op_id = cp.get("catalog_operation_id")
+    return list(
+        repo.get_task_output_assets(
+            profile,
+            flow_media_id,
+            operation_id=catalog_op_id if isinstance(catalog_op_id, str) else None,
+            media_ids=_checkpoint_media_ids(cp) or None,
+            mode=task_type,
+        )
+    )
+
+
+def _invalid_tools(detail: str, *, rule: str) -> dict[str, Any]:
+    member: dict[str, Any] = {"field": "tools", "rule": rule, "limit": None}
+    return {
+        "status": "invalid_tools",
+        "error": bad_param("Invalid Tools", detail, errors=[member])["error"],
+    }

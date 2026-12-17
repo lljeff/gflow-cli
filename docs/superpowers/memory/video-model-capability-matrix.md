@@ -18,7 +18,7 @@ project `5ee3e625-…`; evidence doc
 
 **Update 2026-11-19 (#1375): three of these rows are leaving.** Flow's own catalog
 (`HTrJv`) lists `omni_flash` (Omni 1.1), `veo_3_1_fast` and `veo_3_1_quality` as retiring
-on 2026-12-05; `api/model_catalog.py` holds the dates (`retires_on`), and the menu shows
+on 2026-12-05 (Flow moved it to 2026-12-07 on 2026-12-04, #1775); `api/model_catalog.py` holds the dates (`retires_on`), and the menu shows
 the older Omni with a retirement suffix. From that day, the duration control continues on
 `omni_1_2_flash` (slider, below), and `veo-quality`'s ingredient rejection stops mattering.
 Treat the rows above as history for those three models. Also measured that day on
@@ -104,7 +104,7 @@ must strip ligatures AND not assume the English word.
   misses. A pt-BR run reported 5/5 "picker misses" for exactly this reason. Select
   the Video tab first (ligature `videocam`); production does it via
   `switch_to_video_mode`. **A "model picker missing" report may be a MODE problem,
-  not drift.** Video has only 2 aspects; image has 5 — a fast way to tell which
+  not drift.** Video has only 2 aspects; image has 5 or 14 — a fast way to tell which
   popover you are looking at.
 - An English-only `/Generating will use N credits/` regex returns null on pt-BR
   and reads as "no cost shown" — a silent wrong answer. Match a number next to a

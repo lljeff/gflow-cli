@@ -11,6 +11,7 @@ import httpx
 import pytest
 import structlog
 
+from gflow_cli import __version__
 from gflow_cli.errors import ConfigurationError, NetworkError, TransportTimeoutError
 from gflow_cli.services.speech_ports import SynthesisRequest
 from gflow_cli.services.speech_synthesizers import (
@@ -145,7 +146,10 @@ def test_gemini_uses_dedicated_key_and_parses_audio(monkeypatch: pytest.MonkeyPa
         SynthesisRequest("private text", "Algieba")
     )
     assert result.audio_bytes == b"wav"
-    assert captured["headers"]["x-goog-api-key"] == "private-key"
+    assert captured["headers"] == {
+        "x-goog-api-key": "private-key",
+        "x-goog-api-client": f"gflow-cli/{__version__}",
+    }
     assert "private text" not in json.dumps(captured["headers"])
     assert (
         captured["json"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"][
@@ -388,6 +392,78 @@ def test_edge_retries_transient_no_audio(monkeypatch: pytest.MonkeyPatch) -> Non
 
     assert result.audio_bytes == b"audio"
     assert calls == [2]
+
+
+def test_edge_retries_incomplete_audio(monkeypatch: pytest.MonkeyPatch) -> None:
+    """edge-tts 7.4 raises IncompleteAudio when the stream drops mid-way; it is retried."""
+
+    class IncompleteAudioError(Exception):
+        pass
+
+    calls = [0]
+
+    class Communicate:
+        def __init__(self, *_: Any, **__: Any) -> None:
+            pass
+
+        async def stream(self) -> AsyncIterator[dict[str, Any]]:
+            calls[0] += 1
+            yield {"type": "audio", "data": b"partial"}
+            if calls[0] == 1:
+                raise IncompleteAudioError("Connection closed before the request finished.")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "edge_tts",
+        types.SimpleNamespace(
+            Communicate=Communicate,
+            exceptions=types.SimpleNamespace(
+                NoAudioReceived=type("NoAudioReceived", (Exception,), {}),
+                IncompleteAudio=IncompleteAudioError,
+            ),
+        ),
+    )
+
+    result = EdgeTtsSynthesizer(attempts=3).synthesize(SynthesisRequest("hello", None))
+
+    assert result.audio_bytes == b"partial"
+    assert calls == [2]
+
+
+def test_edge_persistent_incomplete_audio_ends_as_a_network_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream that drops on every attempt ends in NetworkError, not a truncated file."""
+
+    class IncompleteAudioError(Exception):
+        pass
+
+    calls = [0]
+
+    class Communicate:
+        def __init__(self, *_: Any, **__: Any) -> None:
+            pass
+
+        async def stream(self) -> AsyncIterator[dict[str, Any]]:
+            calls[0] += 1
+            yield {"type": "audio", "data": b"partial"}
+            raise IncompleteAudioError("Connection closed before the request finished.")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "edge_tts",
+        types.SimpleNamespace(
+            Communicate=Communicate,
+            exceptions=types.SimpleNamespace(
+                NoAudioReceived=type("NoAudioReceived", (Exception,), {}),
+                IncompleteAudio=IncompleteAudioError,
+            ),
+        ),
+    )
+
+    with pytest.raises(NetworkError):
+        EdgeTtsSynthesizer(attempts=3).synthesize(SynthesisRequest("hello", None))
+    assert calls == [3]
 
 
 def test_edge_persistent_no_audio_refuses_after_retry_bound(

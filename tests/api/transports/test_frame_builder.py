@@ -106,6 +106,21 @@ def test_aspect_goes_to_entry_4_as_flows_own_enum(aspect: Aspect, wire: int) -> 
     assert inner[1][0][4] == wire
 
 
+def test_unmeasured_aspect_refuses_direct_wire_build() -> None:
+    from gflow_cli.api.transports.frame_builder import build_ny6mhc_body
+
+    with pytest.raises(ValueError, match="Unmeasured wire aspect"):
+        _build(aspect=Aspect.PORTRAIT_FOUR_FIVE)
+    with pytest.raises(ValueError, match="Unmeasured wire aspect"):
+        build_ny6mhc_body(
+            prompt="poster",
+            aspect=Aspect.LANDSCAPE_TWENTY_ONE_NINE,
+            project_id="project-123",
+            recaptcha_token="captcha-456",
+            at_token="at-789",
+        )
+
+
 def test_count_is_one_entry_per_image_each_with_its_own_seed() -> None:
     _, inner, _ = _decode_body(_build(entry_seeds=(11, 22)))
     entries = inner[1]
@@ -140,6 +155,18 @@ def test_an_in_project_reference_rides_slot_2_and_a_prompt_chip() -> None:
     entry = inner[1][0]
     assert entry[2] == [["media-1", None, None, None, 1]]
     assert entry[8] == [[[None, [["media-1", "Lighthouse"]]], ["  a fox"]]]
+
+
+def test_two_references_are_two_chips_with_a_spacer_between() -> None:
+    """Flow's own two-reference I2I submit, captured 2026-12-08 (#1906): one chip run per
+    image, a two-space text run between them, and the text after the last chip. A single
+    chip run holding both images is refused by Flow (rpc error 3)."""
+    _, inner, _ = _decode_body(_build(references=(("m-1", "Cliff"), ("m-2", "Dawn"))))
+    entry = inner[1][0]
+    assert entry[2] == [["m-1", None, None, None, 1], ["m-2", None, None, None, 1]]
+    assert entry[8] == [
+        [[None, [["m-1", "Cliff"]]], ["  "], [None, [["m-2", "Dawn"]]], ["  a fox"]]
+    ]
 
 
 def test_no_reference_keeps_the_plain_prompt_document() -> None:

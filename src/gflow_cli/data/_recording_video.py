@@ -88,6 +88,25 @@ def _is_in_place_edit(request: object, flow_media_id: str) -> bool:
     return isinstance(request, EditVideoRequest) and request.source_media_id == flow_media_id
 
 
+def _mark_completed_download_assets(
+    repo: DataRepository, profile_name: str, exc: BaseException
+) -> None:
+    # completed_media_ids alone can mean "accepted" only, so other errors need proof (#1948).
+    if not isinstance(exc, MediaDownloadError) and not getattr(exc, "clip_on_disk", False):
+        return
+    completed_ids: list[str] = [
+        str(mid) for mid in (getattr(exc, "completed_media_ids", None) or ()) if mid
+    ]
+    media_id = getattr(exc, "media_id", None)
+    if media_id and media_id not in completed_ids:
+        completed_ids.append(media_id)
+    for media_id in completed_ids:
+        # #896 / #1948: Flow said DONE and billed; only the transfer failed. Without this the asset
+        # reads "pending" forever and nothing distinguishes it from a failed generation. Same
+        # vocabulary record_completed_video writes. Runs after the operation write.
+        repo.update_asset_status(profile_name, media_id, "MEDIA_GENERATION_STATUS_SUCCESSFUL")
+
+
 class VideoRecordingMixin(RecorderCore):
     """Records scenes, extends, videos and failures."""
 
@@ -529,12 +548,15 @@ class VideoRecordingMixin(RecorderCore):
         """Map a VideoStatus to an operation terminal state and failure detail (#341)."""
         if status.succeeded:
             return (OperationStatus.SUCCEEDED, None, None)
-        reasons = ", ".join(status.failure_reasons) or status.error_message or "unknown reason"
-        return (
-            OperationStatus.FAILED,
-            "generation-failed",
-            redact_error_detail(reasons),
-        )
+        if status.failure_reasons:
+            # Flow enum reason codes (PUBLIC_ERROR_*) carry no user names; keep them
+            # readable so `gflow data list errors` can tell policy failures apart (#1680).
+            detail = redact_error_detail(", ".join(status.failure_reasons), mode="store")
+        else:
+            detail = redact_error_detail(
+                status.error_message or "unknown reason", mode=self.prompt_mode
+            )
+        return (OperationStatus.FAILED, "generation-failed", detail)
 
     def _build_completed_video_asset(
         self,
@@ -642,7 +664,17 @@ class VideoRecordingMixin(RecorderCore):
         asset_id: str,
     ) -> None:
         """Update the STARTED operation to terminal SUCCEEDED/FAILED, or insert fallback."""
-        terminal = self._resolve_video_terminal_outcome(result.status)
+        if result.download_error is None and not result.status.is_terminal:
+            return
+        terminal = (
+            (
+                OperationStatus.FAILED,
+                "media-download",
+                redact_error_detail(result.download_error, mode=self.prompt_mode),
+            )
+            if result.download_error is not None
+            else self._resolve_video_terminal_outcome(result.status)
+        )
         completed_at = _now_utc_iso()
         mode_value, _, _, _ = _video_req_fields(request)
         op = repo.get_operation_for_output_asset(
@@ -752,7 +784,7 @@ class VideoRecordingMixin(RecorderCore):
         :func:`record_failed_operation_safe` so a data-layer fault here can
         never mask the generation error.
         """
-        error_type, error_detail = _classify_failure(exc)
+        error_type, error_detail = _classify_failure(exc, mode=self.prompt_mode)
         completed_at = _now_utc_iso()
         repo = self.repository
         repo.upsert_profile(profile_name, profile_dir)
@@ -770,14 +802,7 @@ class VideoRecordingMixin(RecorderCore):
                 # Already terminal — do not duplicate. An in-place edit's FAILED row may be
                 # an earlier edit of the same clip, so this run's failure is still written.
                 recorded = True
-        if isinstance(exc, MediaDownloadError) and exc.media_id:
-            # #896: Flow said DONE and billed; only the transfer failed. Without this the
-            # asset reads "pending" forever and nothing distinguishes it from a failed
-            # generation. Same vocabulary record_completed_video writes. Runs after the
-            # operation write, which matters more if a busy store fails one of the two.
-            repo.update_asset_status(
-                profile_name, exc.media_id, "MEDIA_GENERATION_STATUS_SUCCESSFUL"
-            )
+        _mark_completed_download_assets(repo, profile_name, exc)
         if recorded:
             return
 

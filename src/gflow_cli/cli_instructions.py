@@ -14,6 +14,7 @@ See ``docs/INSTRUCTIONS.md`` for the approved spec this module implements.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tomllib
 from dataclasses import replace
@@ -34,10 +35,13 @@ from gflow_cli._cli_helpers import (
     run_with_handlers,
     spends_credits,
 )
+from gflow_cli.api._flow_workspace import require_labs_instructions
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.image import AgentInstruction
 from gflow_cli.api.transports import transport_choices
 from gflow_cli.api.video import is_media_uuid
+from gflow_cli.errors import free_read
+from gflow_cli.services.provider_media import refuse_provider_media
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -158,6 +162,7 @@ async def classify_refs(
     char_ids: list[str] = []
     for ref in refs:
         if is_media_uuid(ref):
+            refuse_provider_media([ref], route="instructions")
             image_ids.append(ref)
             continue
         try:
@@ -173,6 +178,20 @@ async def classify_refs(
         else:
             char_ids.append(ref)
     return image_ids, char_ids
+
+
+def refuse_provider_refs(*ref_lists: object) -> None:
+    """Refuse Gemini media ids among refs; call before any Flow client or upload.
+
+    A value that is not a list is skipped: each caller reports that shape itself.
+    """
+    refs = [
+        str(ref)
+        for values in ref_lists
+        if isinstance(values, (list, tuple))
+        for ref in cast("list[Any]", values)
+    ]
+    refuse_provider_media([ref for ref in refs if is_media_uuid(ref)], route="instructions")
 
 
 def _select(brief: ProjectBrief, *, title: str | None, card_id: str | None) -> AgentInstruction:
@@ -262,6 +281,9 @@ def add(
     transport: str | None,
 ) -> None:
     """Add an instruction card TITLE to the project's brief."""
+    run_with_handlers(
+        lambda: asyncio.to_thread(refuse_provider_refs, refs), cli_command="instructions add"
+    )
     provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_add(
@@ -352,7 +374,8 @@ async def _run_list(
     output_format: str = "table",
 ) -> None:
     async with FlowApiClient(profile_dir=profile_dir, transport=transport) as client:
-        brief = await client.get_agent_info(project_id)
+        with free_read():
+            brief = await client.get_agent_info(project_id)
     if output_format == OutputFormat.ID.value:
         for c in brief.cards:
             click.echo(c.id)
@@ -370,17 +393,7 @@ def _brief_payload(project_id: str, brief: ProjectBrief) -> dict[str, Any]:
         "command": "instructions list",
         "project_id": project_id,
         "enabled": brief.enabled,
-        "cards": [
-            {
-                "id": c.id,
-                "title": c.resolved_title(),
-                "enabled": c.enabled,
-                "text": c.text,
-                "image_media_ids": list(c.image_media_ids),
-                "character_ids": list(c.character_ids),
-            }
-            for c in brief.cards
-        ],
+        "cards": [c.as_card() for c in brief.cards],
     }
 
 
@@ -592,6 +605,10 @@ def apply(
 ) -> None:
     """Full-sync the project's brief from FILE (TOML or JSON)."""
     entries = _load_apply_file(file)
+    run_with_handlers(
+        lambda: asyncio.to_thread(refuse_provider_refs, *(e.get("ref") for e in entries)),
+        cli_command="instructions apply",
+    )
     provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_apply(
@@ -649,6 +666,8 @@ async def _run_apply(
     entries: list[dict[str, Any]],
 ) -> None:
     async with FlowApiClient(profile_dir=profile_dir, transport=transport) as client:
+        # Before the uploads below; the other commands refuse inside the API call (#1812).
+        require_labs_instructions(client, route="agentInfo")
         cards = await _cards_from_entries(client, project_id, entries)
         # Full replace: the file is the declarative source of truth for the brief.
         await client.patch_agent_info(project_id, enabled=True, cards=cards)

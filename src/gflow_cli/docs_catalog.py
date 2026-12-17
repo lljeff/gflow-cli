@@ -179,16 +179,31 @@ def _read(entry: Any) -> str:
     searched, because a catalog that raises is worse than one that is lossy.
     """
     try:
-        return entry.read_bytes().decode("utf-8", errors="replace")
+        text = entry.read_bytes().decode("utf-8", errors="replace")
+        # A CRLF checkout must serve the LF bytes a release ships, within the MCP caps (#1983).
+        return text.replace("\r\n", "\n")
     except (OSError, ValueError, AttributeError):  # pragma: no cover - defensive
         return ""
 
 
+_topics_cache: tuple[str, tuple[Topic, ...]] | None = None
+
+
+def clear_cache() -> None:
+    """Drop the cached topic catalog (for tests that swap or mutate the docs directory)."""
+    global _topics_cache
+    _topics_cache = None
+
+
 def topics() -> list[Topic]:
     """Every shipped page, by slug. Empty when no docs directory is available."""
+    global _topics_cache
     directory = _docs_dir()
     if directory is None:
         return []
+    key = str(directory)
+    if _topics_cache is not None and _topics_cache[0] == key:
+        return list(_topics_cache[1])
     found: list[Topic] = []
     for entry in directory.iterdir():
         name = entry.name
@@ -196,7 +211,9 @@ def topics() -> list[Topic]:
             continue
         title, summary = _title_and_summary(_read(entry))
         found.append(Topic(slug=_slug(name), file_name=name, title=title or name, summary=summary))
-    return sorted(found, key=lambda t: t.slug)
+    ordered = tuple(sorted(found, key=lambda t: t.slug))
+    _topics_cache = (key, ordered)
+    return list(ordered)
 
 
 def read(topic: Topic) -> str:
@@ -208,9 +225,8 @@ def read(topic: Topic) -> str:
 
 
 #: Remediation for every refusal this module raises. Without it they inherit
-#: `ConfigurationError._default_remediation`, which tells the reader to run
-#: `gflow config list-transports` — advice about a transport registry, printed at someone
-#: who asked for a documentation page.
+#: `ConfigurationError._default_remediation`, which is about settings, not about the
+#: documentation page the reader asked for.
 _REMEDIATION = "Run `gflow docs` for the list of topics, or `gflow docs --search <term>`."
 
 

@@ -6,6 +6,237 @@
 
 ## Current release
 
+**v0.119.0 — beta.** `CHROME_BINARY` selects the browser for sign-in and generation, a direct text-to-image saves the full-size image, and new projects get past Flow's first-run notice on flow.google.com.
+
+**Added.**
+- **`CHROME_BINARY` selects the browser for sign-in and for generation** (#2033), so Chromium, Helium, Brave and Vivaldi users can name the browser they have; a value that is not a file is exit 11.
+
+**Changed.**
+- **The `playwright` pin moves to 1.66** (#2087), and opening the database on Windows no longer starts `icacls` for files gflow created owner-only (#2011).
+
+**Fixed.**
+- **A direct `gflow image t2i` saves the full-size image instead of a 512 px preview (#2086).**
+- **New projects on flow.google.com get past Flow's first-run notice (#2030).**
+- **`gflow data usage` counts generated character images (#2043).**
+- **The worker application's startup recovery (`gflow_cli.ui.app`) no longer settles a job another process is running (#2050)**; post-create character refusals report `charged: "maybe"` (#2042); two more browser-engine timeouts are typed (#2014); the headed window stays hidden on macOS.
+
+Full ledger: [LIVE_VERIFICATION_v0.119.0](LIVE_VERIFICATION_v0.119.0.md).
+
+<details><summary>v0.118.1 — project creation on the redesigned home</summary>
+
+**v0.118.1 — beta.** Creating a project works again on flow.google.com's redesigned home, which had stopped `gflow project create` and every generation without `--project` on accounts whose home opens on its quick-flows tab.
+
+**Added.**
+- **The website has a cookbook catalog**, with one page per recipe (#2089).
+
+**Fixed.**
+- **`gflow project create`, and every generation without `--project`, work on flow.google.com's redesigned home (#2092).** The home opens on the tab Flow last showed and renders the project grid, with the New project button, for the projects tab only; gflow selects the projects tab when the button is not showing. `gflow auth status` accepts the tab as the signed-in workspace too, and still clicks nothing.
+- **Documentation flowcharts have larger text (#2083).**
+- **A CRLF checkout serves the documentation with LF line endings (#1983, #2017)**, so `gflow docs` and the MCP documentation resources count the bytes the committed file has.
+
+Full ledger: [LIVE_VERIFICATION_v0.118.1](LIVE_VERIFICATION_v0.118.1.md).
+
+</details>
+
+<details><summary>v0.118.0 — Gemini API images, multi-clip video edit, per-pool image usage</summary>
+
+**v0.118.0 — beta.** Images can also be generated through Google's Gemini API with the user's own key, `video edit` produces several clips, the catalog counts images per Flow daily-limit pool, and refusals name what happened.
+
+**Added.**
+- **Gemini API image provider** (`--provider gemini`, MCP `provider="gemini"`), billed by Google to `GFLOW_CLI_GEMINI_MEDIA_API_KEY`; no Flow profile or browser. The default stays Flow.
+- **`gflow data usage` / `gflow_image_usage`** counts images per Flow daily-limit pool (#2000).
+- **`gflow video edit --count` / `gflow_edit_video(count=1..4)`** (#1948).
+- **`gflow auth open`** opens an existing profile's browser for one-time steps (#1788).
+- **Nine more image aspect ratios** (#1967), four `creative-director` image styles, and a warning when the image model in use is being retired (#2048).
+
+**Changed.**
+- **The website has a new design**, and the project is named `gflow (gflow-cli)`.
+- **`movie run` reports `charged: "maybe"`** when another scene of the run may have billed (#1968).
+
+**Fixed.**
+- **`video edit` of an existing clip works again on flow.google.com (#1996)** and follows its clips when the submit reply cannot be read (#2041).
+- **Flow's per-model daily quota is its own error, `model-quota-reached` (#1999);** a model the account may not use is a typed refusal (#2055).
+- **Video `--out-file` relocation keeps staged clips when a copy fails, and queued video checks `out_file` on every path (#2036).**
+- **Untyped errors raised before a submit report `charged: "no"` (#1968).**
+
+Full ledger: [LIVE_VERIFICATION_v0.118.0](LIVE_VERIFICATION_v0.118.0.md).
+
+</details>
+
+<details><summary>v0.117.0 — newer image wire, image layers and SVG, timeout recovery</summary>
+
+**v0.117.0 — beta.** Image generation accepts Flow's newer image wire, Nano Banana 3 can split an image into layers and generate layered SVG, and several flow.google.com failures recover instead of timing out.
+
+**Added.**
+- **`gflow image layers` / `gflow_decompose_image_layers` and `gflow image svg` / `gflow_generate_svg_layers`** (Nano Banana 3, `b7qELb` / `NY6MHc`) on flow.google.com; they need a paid Google AI plan, spend 0 Veo credits, and exit 11 with nothing charged when Flow refuses the model.
+
+**Changed.**
+- **A command that creates its own project no longer reads it back before submitting (#1931).**
+
+**Fixed.**
+- **`image t2i` / `image i2i` accept Flow's `Z9cAtf` submit and `iFxMud` result wire beside `ogiZ0b` (#1954, #1955, #1957).** Offline-tested from the reported traffic; not live-verified, because no account available to the maintainers is served that wire. The `ogiZ0b` path was verified live.
+- **A prompt that a late Flow dialog swallowed is typed again (#1939)**, or the command stops with exit 23 before submitting.
+- **Character slot images download from the project's `Zzl0ze` media URL when the labs media route refuses (#1940).**
+- **Video upscale:** a refusal before rendering reports `charged: no`; a throttle is a rate limit (exit 4); a transient 1080p/720p failure is `next_action: retry`.
+
+Full ledger: [LIVE_VERIFICATION_v0.117.0](LIVE_VERIFICATION_v0.117.0.md).
+
+</details>
+
+<details><summary>v0.116.0 — Nano Banana 3, direct references and upscales, upload terms</summary>
+
+**v0.116.0 — beta.** Nano Banana 3 joins the image models, more image references and both upscales go over direct HTTP, and the account owner can record Flow's video upload terms once per profile.
+
+**Added.**
+- **Nano Banana 3 (`nano3`, #1922)** for text-to-image and image-to-image, with its catalog family mapped for retirement dates.
+- **More image references by id over direct HTTP (#933, #1906, #1922).** An image UUID from the same or another project can go direct with the default `nano2` at one of the five classic measured aspects (one reference, or 2 to 4 captioned ones at 9:16, count 1), and with `nano2-lite`, `nano-pro` or `nano3` at 9:16, count 1; dropdown aspects require the UI and UUIDs that cannot use it exit 36; an unknown id exits 32.
+- **`gflow auth accept-upload-terms` (#1496)** records Flow's one-time video upload terms in a profile, from a terminal only; an upload stopped by that confirmation exits 46.
+- **`gflow voice tts` and `gflow_voice_tts`** synthesise speech with no Flow credits; `gflow audio narrate` is deprecated.
+- **`character create --face-prompt` on flow.google.com**, with `--format-prompt` and `--locale` (#1587, #1908).
+- **`data sync --names` backfills captions and presence on flow.google.com.**
+- **`gflow audio generate PLAN` and `gflow_generate_audio` (#1797)** generate sound effects from a TOML plan through ElevenLabs (`ELEVENLABS_API_KEY`), capped by `--max-credits`; they spend ElevenLabs credits, not Flow's.
+- **The weekly telemetry upload carries four coarse buckets** (`gen_bucket`, `active_days`, `surface`, `media_mix`); no prompt, id or exact count (#1860).
+
+**Changed.**
+- **`gflow image upscale` and `gflow video upscale` go over direct HTTP** for the measured shapes; token-free video reads run with no browser while the direct read is on, and a twice-refused default video upscale continues in the download menu (#1911).
+- **The short video aliases `omni` and `flash` select Omni 1.2 Flash.**
+- **`data sync --names --json` on flow.google.com reports `mode: "titles_and_media"`.**
+
+**Fixed.**
+- **Every command that takes `--tool` refuses an unknown tool, option or style while it parses (#1846),** exit 2, before a browser starts.
+- **A project rename no longer waits 120 s when Flow drops the typed title**, a blank body prompt no longer spends image quota, and Flow's changelog dialog and bonus-credit promo no longer block clicks.
+- **`gflow voice tts` retries an Edge stream that drops mid-way** (edge-tts 7.4), and the pinned Playwright reinstall command names 1.65.3 (#1871).
+
+Full ledger: [LIVE_VERIFICATION_v0.116.0](LIVE_VERIFICATION_v0.116.0.md).
+</details>
+
+<details><summary>v0.115.0 — name rule, unkept titles reported, direct project create</summary>
+
+**v0.115.0 — beta.** Names are checked before anything reaches Flow, every command that creates or renames a project reports a title Flow did not keep, and a standalone project create can skip the browser.
+
+**Added.**
+- **Direct project creation, off by default (#1798).** With `GFLOW_CLI_WIRE_WRITES=1` and the default `direct_http` transport, unless `GFLOW_CLI_FLOW_HOST=labs.google`, `gflow project create` sends Flow's own create RPC with no browser. A stop before the send or a definite refusal (an HTTP 4xx other than 429, RPC codes all 3, 7 or 16) falls back to the browser; a throttle (HTTP 429, RPC code 8) is reported with no fallback; a reply lost after the send exits 7 with `next_action: reconcile` and is never retried through the browser. `--json` names the `route`.
+- **Name rule (#1808).** Project titles and character names are validated on every CLI and MCP surface that creates or renames one, before anything reaches Flow (lookups refuse only an empty name); a refused name exits 2 and spends nothing.
+- **`gflow data sync --names` on flow.google.com (#1799)** reads titles from Flow's paged project list with no browser.
+- **OpenAI-compatible `GET /v1/models` and `POST /v1/images/edits` on `gflow serve` (#1830).** Clients that list models see the four Flow image models; `client.images.edit` runs image-to-image with the uploaded files as references (a `mask` is refused, since Flow has no inpainting).
+- **`gflow feedback [INCIDENT_ID]` and `gflow_feedback` (#1803)** draft a GitHub issue from the newest local incident bundle and send nothing.
+- **A daily `flow-changelog` job (#1800)** opens one issue per new entry on flow.google.com/changelogs.
+
+**Changed.**
+- **`gflow data sync --names` on flow.google.com (#1799)** no longer exits 7: it syncs titles and exits 0, or 1, 3, 4, 6, 7, 8 or 11 with `charged: no`, and its `--json` summary is `mode: "titles"`. A script that branches on exit 7 or on the labs fields for that host needs updating.
+- **A usage error found while a generation runs (#1754)**, such as an unknown `--tool`, exits 2 with the usage message instead of 1. Over MCP, `gflow_generate_image` still reports an unknown tool as unexpected with `charged: maybe` (#1831).
+
+**Fixed.**
+- **A title Flow did not keep is reported (#1804, #1784)** on every command that creates or renames a project, and a verified new project is kept when its rename reply is lost.
+- **`video extend` saves the extension when Flow lists its version late (#1769);** the storyboard tool sends the requested panel count (#1754).
+
+Full ledger: [LIVE_VERIFICATION_v0.115.0](LIVE_VERIFICATION_v0.115.0.md).
+
+</details>
+
+<details><summary>v0.114.0 — image model picker on every pane variant, accepted videos reconciled, credit price drift</summary>
+
+**v0.114.0 — beta.** Image runs reach the model picker on every settings-pane variant, an accepted video is never reported as safe to retry, and the doctor watches credit prices.
+
+**Added.**
+- **Credit price changes in `gflow doctor` (#1555).** `models.catalog_drift` reports a changed or unreadable credit cost per tier from Flow's own catalog, with no extra call.
+
+**Fixed.**
+- **Image model picker on the dropdown aspect variant (#1772, #1773).** The picker excludes the aspect dropdown; a menu that does not open exits 23 with the picker's label.
+- **An accepted video is reconciled, not retried (#1761).** An unexpected error after Flow accepted a video names the media id with `charged: maybe` and `next_action: reconcile`; a page closed after the submit click is no longer a retryable closed browser.
+- **Retirement dates (#1775, #1767).** The static date is 2026-12-07, as Flow's catalog reports; the composer's model refusal names the running profile's date.
+
+Full ledger: [LIVE_VERIFICATION_v0.114.0](LIVE_VERIFICATION_v0.114.0.md).
+
+</details>
+
+<details><summary>v0.113.0 — gflow config, data media --check, the right clip on every failure path</summary>
+
+**Added.**
+- **`gflow config` (#1735).** `list | get | set | unset | path` read and change the `.env` files gflow loads, validate as start-up does, mask secrets and name where each value comes from; `gflow doctor` reports unknown `GFLOW_*` keys.
+- **`gflow data media MEDIA_ID --check` and `gflow_check_media` (#897).** Flow's own generation state and the local copy state, with no download and no credits.
+- **Model retirement dates from Flow's catalog (#1375)** in `gflow models` and `gflow_list_models`; `gflow download` and `gflow generations` aliases (#1746); `gflow capabilities --profile` with `host_observed`.
+
+**Changed.**
+- **Prompt tools (#1720, #1721, #1757).** `creative-director` and `storyboard` require camera position and movement per shot; a tool failure is reported instead of returning the input with exit 0; rewritten prompts keep their line breaks.
+
+**Fixed.**
+- **An extended clip downloads its current version (#1352),** never the first `as29s` record.
+- **A direct video that fails after Flow accepted it names the clip (#1701);** a missing image `@mention` on the direct route ends in reference-not-found, exit 32 (#1682).
+- **A browser close before Create or during `project rename` is safe to retry (#1706);** `click>=8.2.0` is declared (#1680).
+
+Full ledger: [LIVE_VERIFICATION_v0.113.0](LIVE_VERIFICATION_v0.113.0.md).
+
+</details>
+
+<details><summary>v0.112.0 — movie runs over MCP, no double-billed scenes on resume</summary>
+
+**v0.112.0 — beta.** A movie manifest runs over MCP, and a resumed movie run never bills an unchanged scene twice.
+
+**Added.**
+- **`gflow_movie_run` (#1459).** The MCP twin of `gflow movie run`: a manifest by path or inline text with a `run_id`, a required credit cap, every path confined to the output directory, per-scene status in the reply, and resume by the same manifest or `run_id`.
+- **Documentation sections over MCP (#1685).** `gflow://docs/{topic}/{section}` serves one `##` section; truncation footers link to them.
+
+**Changed.**
+- **`movie run` exits 80 on a partial run (#1717).** Some scenes on disk and others not is a partial result, as for images.
+- **A movie scene is recorded the moment it is sent and when Flow accepts it (#1459).** A resumed run fetches an accepted scene by media id and never re-sends a scene Flow may have taken; an unreadable state file stops the run (exit 11).
+- **`gflow_cli.errors` is split by responsibility (#1715);** every import keeps working.
+
+**Fixed.**
+- **A billed movie scene whose clip never reached disk is downloaded on the next run (#1717),** with no new submission.
+- **`GFLOW_MCP_NO_SPEND` in a `.env` file enables no-spend mode (#1700);** no-spend mode refuses 4K image upscales before a browser starts (#1688).
+- **Chrome's translate offer stays closed in generation profiles (#1695),** remediation text for exits 14, 18 and 39 matches where they are raised (#1702), accepted video ids survive an unexpected collection error (#1698), and error pointers name the page that explains them (#1686).
+
+Full ledger: [LIVE_VERIFICATION_v0.112.0](LIVE_VERIFICATION_v0.112.0.md).
+
+</details>
+
+<details><summary>v0.111.0 — agent guidance, @Name on flow.google.com, accepted-submit failures name the clip</summary>
+
+**v0.111.0 — beta.** Agents get a session overview and a documentation pointer on every error, `@Name` characters resolve on flow.google.com, and a failure after an accepted submit names the clip.
+
+**Added.**
+- **Agent guidance (#1604).** `docs/OVERVIEW.md` is sent as the MCP server instructions, `gflow://docs`, `gflow://docs/{topic}` and `gflow://docs/{topic}/{section}` (#1685) serve the published guidance, and every RFC 9457 error carries `docs`: `gflow docs <topic>` on the CLI, `gflow://docs/<topic>` on MCP.
+- **`gflow image upload` on flow.google.com (#1200).**
+- **`video r2v` with only a saved character (#1213).**
+
+**Changed.**
+- **`@Name` reads the active character catalog on flow.google.com (#1661).** An unknown name is a typed reference-not-found (exit 32); redacted history keeps entity ids and drops names.
+
+**Fixed.**
+- **A failure after an accepted submit names the clip and is not retryable (#1658).**
+- **An upload stopped by Flow's rights dialog fails at once (#1540);** a video clip in an r2v reference points to `gflow video edit`.
+- **TEXT-format exception logging no longer crashes (#1675)**, plus `character rm` to Trash (#1445) and its handling of Flow replies about other characters (#1663), queue recovery for a job another process is running (#1687), the held-profile auth status (#1640), the late promo dialog (#1641) and the drift probe's model picker (#1643).
+
+Full ledger: [LIVE_VERIFICATION_v0.111.0](LIVE_VERIFICATION_v0.111.0.md).
+
+</details>
+
+<details><summary>v0.110.0 — zero balance, requested-only local references, model picker drift check</summary>
+
+**v0.110.0 — beta.** A zero Veo balance reads as zero, a local reference is committed only when the picker offers that upload, and the nightly drift check watches the video model picker.
+
+**Added.**
+- **The nightly selector-drift check watches the video model picker (#622).** It opens the picker once, grades each model entry against the driver's own matchers, and clicks no model; models past their retirement date are optional.
+
+**Changed.**
+- **The README tool-count test checks every count (#1627).**
+
+**Fixed.**
+- **A zero balance reads as 0 credits (#1632).** `gflow credits` and `gflow_get_credits` report `credits: 0` instead of exit 7; with the direct balance read on, a planned direct video submit at a zero balance is refused with exit 37 before sending (#1639 tracks `[Lower Priority]` models).
+- **A local `--ref` is committed only when the picker offers that upload (#1626, Refs #1581)**, for extend, reference-to-video and the image-to-image fallback.
+- **Two success-path events log at info, not warning,** on an account Flow serves on flow.google.com (#1400).
+- **The flow.google.com image e2e tests assert the route each run took (#1624).**
+
+**Documentation.**
+- **Film image recipe (#1533)** and the Chinese README links (#1511).
+
+Full ledger: [LIVE_VERIFICATION_v0.110.0](LIVE_VERIFICATION_v0.110.0.md).
+
+</details>
+
+<details><summary>v0.109.0 — more surfaces headless, truthful partial and refused outcomes</summary>
+
 **v0.109.0 — beta.** More surfaces headless by default, and truthful outcomes on partial and refused work.
 
 **Added.**
@@ -27,6 +258,8 @@
 - `--json` prints a JSON error for failures before the command runs (#1589).
 
 Full ledger: [LIVE_VERIFICATION_v0.109.0](LIVE_VERIFICATION_v0.109.0.md).
+
+</details>
 
 <details><summary>v0.108.0 — headless reCAPTCHA mint and direct HTTP by default</summary>
 
@@ -1168,6 +1401,16 @@ migrated accounts (#795), and the agent-only composer driver (#799, #824 open).
 
 | Milestone | Status |
 |---|---|
+| `CHROME_BINARY` browser selection; full-size direct t2i; first-run notice cleared before project creation; character images counted in `data usage` | ✅ done (v0.119.0) |
+| Gemini API image provider; `data usage` and typed model-quota refusal; `video edit --count`; `auth open`; nine more image aspect ratios; new website | ✅ done (v0.118.0) |
+| Flow's `Z9cAtf`/`iFxMud` image wire accepted beside `ogiZ0b` (offline-tested, not live-verified); Nano Banana 3 image layers and layered SVG; prompt-typing recovery; character slot media fallback; upscale refusal and throttle classes | ✅ done (v0.117.0) |
+| Nano Banana 3; image references by id over direct HTTP; direct image and video upscale; `auth accept-upload-terms`; `voice tts`; face-prompt characters on flow.google.com; `--tool` refused while parsing | ✅ done (v0.116.0) |
+| Name rule before anything reaches Flow; unkept project titles reported on every create and rename; direct project create (off by default, reconcile never twice); `data sync --names` from Flow's project list; `gflow feedback` issue drafts; OpenAI-compatible `/v1/models` and `/v1/images/edits`; changelog watch | ✅ done (v0.115.0) |
+| Image model picker on the dropdown aspect variant; accepted videos reconciled, not retried (incl. a page closed after the click); credit price drift in `gflow doctor`; retirement date 2026-12-07 and the running profile's date in the refusal | ✅ done (v0.114.0) |
+| `gflow config` (list/get/set/unset/path, validated, masked, origins; doctor unknown-key check); `data media --check` and `gflow_check_media`; model retirement dates from Flow's catalog; extended clips download their current version; accepted direct videos named on failure; missing `@mention` refused on the direct route; prompt-tool failures reported | ✅ done (v0.113.0) |
+| `gflow_movie_run` over MCP (manifest path or inline text with `run_id`, required cap, confined paths, per-scene status, resume without re-billing); movie scenes recorded when sent and when accepted; billed-but-undownloaded clips fetched on re-run and exit 80 on a partial movie run; no-spend from `.env`; documentation sections over MCP | ✅ done (v0.112.0) |
+| Agent guidance (session overview as MCP instructions, `gflow://docs` resources, a `docs` pointer on every error); `@Name` through the active character catalog on flow.google.com; image upload on flow.google.com; entity-only reference-to-video; accepted media ids in failure envelopes; upload-rights dialog fail-fast | ✅ done (v0.111.0) |
+| Zero Veo balance read as 0 with an exit-37 refusal before a direct video send; extend, reference-to-video and image-to-image commit only the requested local reference; the nightly drift check grades the video model picker; quieter flow.google.com auth success; film image recipe (#1632 #1626 #622 #1400 #1624 #1627 #1533 #1511) | ✅ done (v0.110.0) |
 | Partial image results and saved-image checks on CLI and MCP; default video upscale to the best free scale; read-only composer report in `gflow doctor`; truthful stray-verdict ordering and prompt-safe start+end guard on flow.google.com; owner-only Windows SQLite sidecars; Playwright 1.65; more UI surfaces headless under `auto` | ✅ done (v0.109.0) |
 | Headless reCAPTCHA mint and direct HTTP by default for the measured shapes (images, text-to-video incl. bare t2v, image-to-video, 1080p upscale), one headless retry and no resend after a send, route decided before launch, `--browser-visibility` with MCP twin, `docs/BROWSER_MODES.md`; promo-dialog fix (#1371 #1545 #1546 #1547 #1557) | ✅ done (v0.108.0) |
 | OpenAI-compatible `POST /v1/images/generations` on `gflow serve`; `video edit` and local-source `video extend` (duration, references, quote-checked cap) on flow.google.com with MCP twins; caption styling; `direct_http` counts 2-4 with a reference; short image replies reported; owner-only `gflow.db` (#1365 #1467 #1468 #1432 #1455 #1489 #1437) | ✅ done (v0.107.0) |

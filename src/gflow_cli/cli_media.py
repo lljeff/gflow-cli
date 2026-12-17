@@ -14,6 +14,7 @@ from gflow_cli._cli_helpers import (
     run_with_handlers,
     spends_credits,
 )
+from gflow_cli.error_docs import cli_docs_pointer
 from gflow_cli.errors import ProblemDetails
 from gflow_cli.services.media_trash import (
     MediaTrashResult,
@@ -21,6 +22,7 @@ from gflow_cli.services.media_trash import (
     restore_media_service,
     trash_media_service,
 )
+from gflow_cli.services.provider_media import refuse_provider_asset
 
 
 def _is_interactive() -> bool:
@@ -101,16 +103,19 @@ def trash_subcommand(
             resolved_project_id = asset.flow_project_id
             resolved_profile = asset.profile_name
             kind = asset.kind.value
+            refuse_provider_asset(resolved_profile, media_id, route="media trash")
 
         if not yes:
             if not _is_interactive():
                 if is_json:
+                    problem_type = "https://gflow-cli.dev/errors/confirmation-required"
                     problem = ProblemDetails(
-                        type="https://gflow-cli.dev/errors/confirmation-required",
+                        type=problem_type,
                         title="Confirmation required",
                         status=400,
                         detail="--yes is required when running non-interactively to trash media.",
                         charged="no",
+                        docs=cli_docs_pointer(problem_type),
                     )
                     json_output.emit(dict(problem))
                     sys.exit(2)

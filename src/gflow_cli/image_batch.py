@@ -10,6 +10,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,7 @@ from rich.table import Table
 
 from gflow_cli._cli_helpers import (
     client_visibility,
+    ensure_project,
     image_route,
     safe_path_text,
 )
@@ -31,9 +33,11 @@ from gflow_cli.api.image import (
     GenerateImageRequest,
     ImageRef,
     Model,
+    aspect_choices,
     describe_result_warning,
     saved_images_warnings,
 )
+from gflow_cli.api.model_catalog import warn_if_retiring
 from gflow_cli.api.transports.ui_automation import UiAutomationTransport
 from gflow_cli.config import get_settings, parse_jitter_range
 from gflow_cli.data.models import OperationKind
@@ -51,11 +55,13 @@ from gflow_cli.errors import (
     DataStoreError,
     GFlowError,
     MediaAttributionError,
+    ModelQuotaReachedError,
     RpcResponseUnavailableError,
     active_exit_code,
     exit_code_for,
     legacy_exit_code_for,
 )
+from gflow_cli.services.model_catalog import resolve_local_catalog
 from gflow_cli.storage import cloud_info_from_path
 
 if TYPE_CHECKING:
@@ -89,7 +95,7 @@ def _prompt_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-ALLOWED_ASPECT_RATIOS: tuple[str, ...] = ("9:16", "16:9", "1:1", "4:3", "3:4")
+ALLOWED_ASPECT_RATIOS: tuple[str, ...] = tuple(aspect_choices())
 ALLOWED_MODELS: tuple[str, ...] = (
     "nano2",
     "nano21",
@@ -97,6 +103,8 @@ ALLOWED_MODELS: tuple[str, ...] = (
     "nano-2.1",
     "nano-pro",
     "nano2-lite",
+    "nano3",
+    "nano-3",
     "image4",
     "imagen4",
 )
@@ -551,6 +559,14 @@ def planned_row_route(item: BatchPromptItem, transport: str | None) -> Route:
     return image_route(_to_request(item), transport=transport)
 
 
+def _row_error(exc: GFlowError) -> str:
+    """A failed row keeps one string, so a quota reset estimate goes in it (#2000)."""
+    error = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, ModelQuotaReachedError) and exc.resets_at:
+        error += f" (estimated reset: {exc.resets_at})"
+    return error
+
+
 async def run_one_image_prompt(
     *,
     client: Any,
@@ -629,7 +645,7 @@ async def run_one_image_prompt(
             index=idx,
             prompt=item,
             status="fail",
-            error=f"{type(exc).__name__}: {exc}",
+            error=_row_error(exc),
             exit_code=legacy_exit_code_for(exc),
         )
 
@@ -752,6 +768,18 @@ def _record_row_success(
         )
 
 
+def saved_title(warnings: list[dict[str, str]], project_id: str, requested: str) -> str:
+    """The title Flow saved when it kept another one, else the requested one (#1804)."""
+    return next(
+        (
+            w["saved_title"]
+            for w in warnings
+            if w.get("type") == "project_title_unconfirmed" and w.get("project_id") == project_id
+        ),
+        requested,
+    )
+
+
 async def run_image_batch(
     *,
     profile_dir: Path,
@@ -769,6 +797,7 @@ async def run_image_batch(
     _command: str,
     project_id: str | None = None,
     resumed: dict[int, BatchOutcome] | None = None,
+    warning_sink: list[dict[str, str]] | None = None,
 ) -> list[BatchOutcome]:
     """Run prompts sequentially through one FlowApiClient session.
 
@@ -781,6 +810,8 @@ async def run_image_batch(
 
     ``resumed`` maps a row index to the outcome a previous run already produced in this
     project (#934): that row is not submitted, and a ``batch:N`` child references it.
+
+    ``warning_sink`` collects the result warnings of creating the project (#1804).
     """
     results: dict[int, BatchOutcome] = {}
     # One upload per distinct local file per run (one run, one project).
@@ -788,6 +819,7 @@ async def run_image_batch(
     # Uploads whose outcome is unknown (#1009): they may have saved, so never re-upload.
     lost_uploads: dict[str, RpcResponseUnavailableError] = {}
     project_created = project_id is None
+    sink = warning_sink if warning_sink is not None else []
 
     async def image_worker(
         client: Any,
@@ -859,7 +891,7 @@ async def run_image_batch(
             profile_name=_profile_name,
             profile_dir=profile_dir,
             command=_command,
-            project_title=project_title,
+            project_title=saved_title(sink, project_id, project_title),
             reference=reference,
             project_created=project_created,
             reference_file=reference_file,
@@ -882,6 +914,7 @@ async def run_image_batch(
         output_dir=output_dir,
         jitter_range=jitter_range,
         project_id=project_id,
+        warning_sink=sink,
     )
     return sorted(outcomes, key=lambda outcome: outcome.index)
 
@@ -899,10 +932,12 @@ async def run_sequential_batch(
     client_factory: Callable[..., Any] | None = None,
     jitter_range: tuple[float, float] | None = None,
     project_id: str | None = None,
+    warning_sink: list[dict[str, str]] | None = None,
 ) -> list[BatchOutcome]:
     """Generic sequential orchestrator for Flow API batches.
 
-    ``project_id`` runs the batch in that existing project; otherwise one is created.
+    ``project_id`` runs the batch in that existing project; otherwise one is created,
+    and ``warning_sink`` receives its title warning when Flow kept another title (#1804).
 
     ``jitter_range`` paces submissions with a random ``uniform(min, max)`` sleep
     before every prompt after the first (anti-bot cadence, same contract as the
@@ -919,11 +954,9 @@ async def run_sequential_batch(
     async with factory(
         profile_dir=profile_dir, visibility=visibility, transport=transport
     ) as client:
-        run_project_id = (
-            project_id
-            if project_id is not None
-            else (await client.create_project(title=project_title)).project_id
-        )
+        run_project_id, title_warnings = await ensure_project(client, project_id, project_title)
+        if warning_sink is not None:
+            warning_sink.extend(title_warnings)
         for idx, item in enumerate(items):
             if idx > 0 and jitter_range and jitter_range[1] > 0:
                 delay = random.uniform(*jitter_range)  # noqa: S311 - pacing, not crypto
@@ -1482,6 +1515,10 @@ async def run_manifest_image_batch(
 
         # Build per-prompt requests.
         requests = [_to_request(item) for item in prompts]
+        # This path drives the transport itself, past the client's own warning.
+        resolution = resolve_local_catalog(profile_dir)
+        for model in dict.fromkeys(request.model for request in requests):
+            warn_if_retiring(model, today=date.today(), resolution=resolution)
 
         # Single delegation — transport handles editor/listener/jitter logic.
         batch_start = time.monotonic()

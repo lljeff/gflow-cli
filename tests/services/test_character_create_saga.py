@@ -25,6 +25,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
+import structlog
 
 from gflow_cli.api.character import CharacterCreateResult, CharacterImageRequest
 from gflow_cli.errors import UiSelectorDriftError, WireFormatError
@@ -130,6 +131,7 @@ async def test_happy_face_only_call_order() -> None:
         project_id=PROJECT_ID,
         entity_id=ENTITY_ID,
         name=NAME,
+        model="NARWHAL",
     )
 
     # Assert generate called once (face only)
@@ -164,6 +166,8 @@ async def test_happy_face_only_call_order() -> None:
         voice=None,
         personality=None,
         image_paths=["/tmp/face_slot0.png"],
+        model="NARWHAL",
+        slot_models=["NARWHAL"],
     )
 
     # Result DTO is correct
@@ -176,6 +180,19 @@ async def test_happy_face_only_call_order() -> None:
     assert result.voice is None
     # The downloaded local image path is threaded into the result (face = slot 0)
     assert result.image_paths == ("/tmp/face_slot0.png",)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_retry_preserves_slot_models_after_first_write_fails() -> None:
+    recorder = _make_recorder()
+    recorder.record_character_partial.side_effect = [RuntimeError("checkpoint failed"), None]
+
+    with pytest.raises(RuntimeError, match="checkpoint failed"):
+        await character_create(_make_client(), recorder, **_saga_kwargs())
+
+    retry = recorder.record_character_partial.call_args_list[1]
+    assert retry.kwargs["slot_models"] == ["NARWHAL"]
+    assert retry.kwargs["slot_timestamps"]
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +540,8 @@ async def test_voice_and_personality_forwarded() -> None:
         voice="kore",
         personality="brave and kind",
         image_paths=["/tmp/face_slot0.png"],
+        model="NARWHAL",
+        slot_models=["NARWHAL"],
     )
 
 
@@ -641,3 +660,204 @@ async def test_rollback_spares_an_entity_the_backend_has_bound(monkeypatch: obje
 
     client.delete_characters.assert_not_called()
     recorder.record_character_abandoned.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# #1811: a slot whose media id could not be read is reported, never cleared
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_unread_body_media_id_warns_and_is_not_committed() -> None:
+    """An empty media id names its slot in ``warnings`` and is never PATCHed onto Flow."""
+    client = _make_client(body_result=(WF1, "", None))
+    recorder = _make_recorder()
+
+    result = await character_create(client, recorder, **_saga_kwargs(body=BODY_REQ))
+
+    # Committing "" would clear the primaryMediaId Flow already gave the workflow.
+    assert client.commit_workflow.call_args_list == [
+        call(WF0, project_id=PROJECT_ID, primary_media_id=M0)
+    ]
+    assert result.workflow_ids == (WF0, WF1)
+    assert [(w["type"], w["slot"], w["workflow_id"]) for w in result.warnings] == [
+        ("character_media_unread", "body", WF1)
+    ]
+    assert "could not read its media id" in result.warnings[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_read_media_ids_carry_no_warning() -> None:
+    client = _make_client()
+    result = await character_create(client, _make_recorder(), **_saga_kwargs(body=BODY_REQ))
+    assert result.warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_slot_without_a_media_id_warns_again() -> None:
+    """#1811: a slot recorded with an empty media id is still reported on resume."""
+    client = _make_client()
+    recorder = _make_recorder()
+    recorder.repository.find_incomplete_character = MagicMock(
+        return_value={
+            "row_id": ROW_ID,
+            "entity_id": ENTITY_ID,
+            "workflow_ids": [WF0, WF1],
+            "primary_media_ids": [M0, ""],
+        }
+    )
+
+    result = await character_create(client, recorder, **_saga_kwargs(body=BODY_REQ))
+
+    client.generate_character_image.assert_not_called()
+    assert [(w["slot"], w["workflow_id"]) for w in result.warnings] == [("body", WF1)]
+
+
+@pytest.mark.asyncio
+async def test_a_retiring_character_model_warns_once_for_face_and_body() -> None:
+    """#2048: the saga is what `character create` (labs) and movie characters both call."""
+    face = CharacterImageRequest(prompt="a face", model="nanopro")
+    body = CharacterImageRequest(prompt="a body", model="nanopro")
+    with structlog.testing.capture_logs() as logs:
+        await character_create(
+            _make_client(), _make_recorder(), **_saga_kwargs(face=face, body=body)
+        )
+    assert [e["model"] for e in logs if e["event"] == "model.retiring"] == ["GEM_PIX_2"]
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_face_model_and_timestamp_across_model_change(
+    tmp_path: Path,
+) -> None:
+    """Resuming under nano2 keeps an earlier nanopro face in Nano Banana Pro."""
+    from datetime import UTC, datetime, timedelta
+
+    from gflow_cli.data.recorder import OperationRecorder
+    from gflow_cli.data.repository import DataRepository
+    from gflow_cli.data.store import DataStore
+    from gflow_cli.services.image_usage import collect_image_usage
+
+    db = tmp_path / "gflow.db"
+    face_img = tmp_path / "face.png"
+    body_img = tmp_path / "body.png"
+    face_img.write_bytes(b"\x89PNG\r\n\x1a\nface")
+    body_img.write_bytes(b"\x89PNG\r\n\x1a\nbody")
+    expired = (
+        (datetime.now(UTC) - timedelta(hours=30))
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+    with DataStore.open(db) as store:
+        repo = DataRepository(store)
+        recorder = OperationRecorder(repo, prompt_mode="store")
+
+        async def _fail_body(**kwargs: object) -> tuple[str, str, str]:
+            if kwargs.get("image_reference_index") == 0:
+                return (WF0, M0, str(face_img))
+            raise WireFormatError("body interrupted", route="test")
+
+        client1 = _make_client()
+        client1.generate_character_image = AsyncMock(side_effect=_fail_body)
+        with pytest.raises(WireFormatError):
+            await character_create(
+                client1,
+                recorder,
+                profile_name=PROFILE_NAME,
+                profile_dir=tmp_path / "profile",
+                project_id=PROJECT_ID,
+                name=NAME,
+                face=CharacterImageRequest(prompt="a face", model="nanopro"),
+                body=CharacterImageRequest(prompt="a body", model="nanopro"),
+            )
+
+        # Age the initial face generation past the 24h window to simulate next-day resume.
+        prior = repo.find_incomplete_character(PROJECT_ID, NAME)
+        assert prior is not None
+        store.conn.execute(
+            "UPDATE operations "
+            "SET started_at = ?, "
+            "metadata_json = json_set(metadata_json, '$.slot_timestamps[0]', ?) "
+            "WHERE id = ?",
+            (expired, expired, prior["row_id"]),
+        )
+        store.conn.commit()
+
+        client2 = _make_client()
+        client2.generate_character_image = AsyncMock(return_value=(WF1, M1, str(body_img)))
+        await character_create(
+            client2,
+            recorder,
+            profile_name=PROFILE_NAME,
+            profile_dir=tmp_path / "profile",
+            project_id=PROJECT_ID,
+            name=NAME,
+            face=CharacterImageRequest(prompt="a face", model="nano2"),
+            body=CharacterImageRequest(prompt="a body", model="nano2"),
+        )
+
+        asset_rows = {
+            r["flow_media_id"]: r["model"]
+            for r in store.conn.execute("SELECT flow_media_id, model FROM assets").fetchall()
+        }
+
+    assert asset_rows == {M0: "GEM_PIX_2", M1: "NARWHAL"}
+    usage = collect_image_usage(profile=PROFILE_NAME, db_path=db)
+    assert [(w["pool"], w["images"]) for w in usage["windows"]] == [
+        ("Nano Banana 2.1 & 2 Lite", 1),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_prefix_row_leaves_recovered_face_unknown_and_counts_new_body(
+    tmp_path: Path,
+) -> None:
+    """A pre-fix STARTED row without slot_models must not assign the retry's model to face."""
+    from gflow_cli.data.recorder import OperationRecorder
+    from gflow_cli.data.repository import DataRepository
+    from gflow_cli.data.store import DataStore
+    from gflow_cli.services.image_usage import collect_image_usage
+
+    db = tmp_path / "gflow.db"
+    body_img = tmp_path / "body.png"
+    body_img.write_bytes(b"\x89PNG\r\n\x1a\nbody")
+
+    with DataStore.open(db) as store:
+        repo = DataRepository(store)
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        row_id = recorder.record_character_started(
+            profile_name=PROFILE_NAME,
+            profile_dir=tmp_path / "profile",
+            project_id=PROJECT_ID,
+            entity_id=ENTITY_ID,
+            name=NAME,
+        )
+        recorder.record_character_partial(
+            row_id=row_id,
+            workflow_ids=[WF0],
+            primary_media_ids=[M0],
+        )
+
+        client = _make_client()
+        client.generate_character_image = AsyncMock(return_value=(WF1, M1, str(body_img)))
+        await character_create(
+            client,
+            recorder,
+            profile_name=PROFILE_NAME,
+            profile_dir=tmp_path / "profile",
+            project_id=PROJECT_ID,
+            name=NAME,
+            face=CharacterImageRequest(prompt="a face", model="nano2"),
+            body=CharacterImageRequest(prompt="a body", model="nano2"),
+        )
+
+        asset_rows = {
+            r["flow_media_id"]: r["model"]
+            for r in store.conn.execute("SELECT flow_media_id, model FROM assets").fetchall()
+        }
+
+    assert asset_rows == {M1: "NARWHAL"}
+    usage = collect_image_usage(profile=PROFILE_NAME, db_path=db)
+    assert [(w["pool"], w["images"]) for w in usage["windows"]] == [
+        ("Nano Banana 2.1 & 2 Lite", 1),
+    ]

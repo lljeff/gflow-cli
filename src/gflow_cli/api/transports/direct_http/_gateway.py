@@ -32,10 +32,17 @@ from gflow_cli.api.submit_policy import (
     RefusedNotBilled,
     classify_reply,
     not_sent,
+    note_finished,
     starts_exceed,
 )
-from gflow_cli.api.transports._mc_common import _submit_refusal
-from gflow_cli.errors import ContentPolicyError, GFlowError, NetworkError
+from gflow_cli.api.transports._mc_refusal import _submit_refusal
+from gflow_cli.errors import (
+    ContentPolicyError,
+    GFlowError,
+    ModelAccessDeniedError,
+    ModelQuotaReachedError,
+    NetworkError,
+)
 from gflow_cli.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
@@ -50,7 +57,9 @@ _ORIGIN = "https://flow.google.com"
 _RpcSpec = tuple[str, str, str, str]  # rpcid, reCAPTCHA action, noun, reconcile hint
 
 #: The billed or stored writes this transport may send, each measured on flow.google.com.
-WRITE_RPCIDS = frozenset({"ogiZ0b", "maseQ", "YhhmEf", "eb1hJf", "p0UkFb"})
+WRITE_RPCIDS = frozenset(
+    {"ogiZ0b", "maseQ", "YhhmEf", "eb1hJf", "p0UkFb", "SPrCad", "b7qELb", "NY6MHc"}
+)
 # Raised while the connection opens, before any byte of the request is written.
 _CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
@@ -66,6 +75,8 @@ class SubmitAttempt:
     ``sent`` flips to ``True`` the moment ``client.send`` is entered for the write. On exit,
     any failure after that point becomes ``DirectAttemptEnded(Indeterminate)``; a failure
     before it propagates as raised (the session, shell and mint steps raise ``not_sent``).
+    Once Flow's reply names what it accepted (:meth:`note_accepted`), that error also names
+    the accepted media, may be charged and asks for a reconcile (#1701).
     """
 
     def __init__(
@@ -81,6 +92,8 @@ class SubmitAttempt:
         self._profile_dir = profile_dir
         self._token_source = token_source
         self._on_before_submit = on_before_submit
+        self._accepted: str | None = None
+        self._recover_hint = ""
 
     async def __aenter__(self) -> SubmitAttempt:
         return self
@@ -93,9 +106,10 @@ class SubmitAttempt:
     ) -> None:
         if not self.sent or not isinstance(exc, Exception):
             return  # pre-send failures, cancellation and success pass through unchanged
-        if isinstance(exc, ContentPolicyError):
-            return  # Flow named a content refusal; it is final and is not resent either
+        if isinstance(exc, ContentPolicyError | ModelQuotaReachedError | ModelAccessDeniedError):
+            return  # Flow named a refusal (content, model limit or access); final, never resent
         if isinstance(exc, DirectAttemptEnded) and not isinstance(exc.outcome, NotSent):
+            self._name_accepted(exc.error)
             return
         outcome = Indeterminate(
             rpcid=self.spec[0], cause=f"{type(exc).__name__} ({_first_line(exc)})"
@@ -103,9 +117,25 @@ class SubmitAttempt:
         if isinstance(exc, GFlowError):
             # A typed failure keeps its type; past the send it is never a retry.
             exc.retryable = False
+            self._name_accepted(exc)
             log.warning("direct.indeterminate", rpcid=outcome.rpcid, cause=outcome.cause)
             raise DirectAttemptEnded(outcome, error=exc) from exc
-        raise self._ended(outcome) from exc
+        ended = self._ended(outcome)
+        self._name_accepted(ended.error)
+        raise ended from exc
+
+    def note_accepted(self, media_id: str | None, *, recover_hint: str) -> None:
+        """Record the clip Flow says it accepted; call only after ``send`` returned.
+
+        Only the first id is kept: one attempt is one submit, so one accepted clip.
+        """
+        if media_id and self._accepted is None:
+            self._accepted, self._recover_hint = media_id, recover_hint
+
+    def _name_accepted(self, error: GFlowError | None) -> None:
+        # Once per error: ``note_finished`` rewrites the detail each time it runs.
+        if error is not None and self._accepted and not getattr(error, "completed_media_ids", None):
+            note_finished(error, [self._accepted], self._recover_hint)
 
     async def mint(self) -> str:
         """The reCAPTCHA token for this write's action, from the injected source."""
@@ -138,7 +168,11 @@ class SubmitAttempt:
                 response = await self._open(client, request)
             except _CONNECT_ERRORS as exc:
                 raise not_sent(f"connect:{type(exc).__name__}") from exc
-        outcome = classify_reply(rpcid, response.status_code, response.text)
+        try:
+            outcome = classify_reply(rpcid, response.status_code, response.text)
+        except GFlowError:  # a typed refusal is a rejected reply too
+            flow_wire.forget_tokens(self._profile_dir)
+            raise
         if isinstance(outcome, Accepted):
             return response
         flow_wire.forget_tokens(self._profile_dir)

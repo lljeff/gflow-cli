@@ -20,7 +20,13 @@ import gflow_cli.mcp.character_tools  # noqa: F401
 # and TestMcpPrompts fails for the rest of the process. Single-process runs happened to
 # import them earlier; pytest-xdist's scheduling did not (5 failures, measured).
 import gflow_cli.mcp.doctor_tools  # noqa: F401
+import gflow_cli.mcp.feedback_tools  # noqa: F401
+import gflow_cli.mcp.image_layer_tools  # noqa: F401
+import gflow_cli.mcp.image_tools  # noqa: F401
+import gflow_cli.mcp.image_usage_tools  # noqa: F401
+import gflow_cli.mcp.media_check_tools  # noqa: F401
 import gflow_cli.mcp.media_trash_tools  # noqa: F401
+import gflow_cli.mcp.movie_tools  # noqa: F401
 import gflow_cli.mcp.prompts
 import gflow_cli.mcp.resources
 import gflow_cli.mcp.tools  # noqa: F401
@@ -64,7 +70,7 @@ def set_image_tool(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[str, Any]]
 
     def _set(result: dict[str, Any]) -> FakeTool:
         fake = FakeTool(result)
-        monkeypatch.setattr(gflow_cli.mcp.tools, "gflow_generate_image", fake)
+        monkeypatch.setattr(gflow_cli.mcp.image_tools, "gflow_generate_image", fake)
         return fake
 
     return _set

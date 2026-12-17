@@ -149,22 +149,20 @@ def test_t2i_applies_tool_per_prompt_in_batch(monkeypatch: pytest.MonkeyPatch) -
         calls.append(text)
         return f"EXPANDED:{text}", text, None
 
-    captured: dict[str, object] = {}
-
-    def fake_exec(batch_prompts, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
-        captured["items"] = batch_prompts
+    def stop_after_tools(*_args: object) -> None:
+        raise SystemExit(0)  # the rewrite ran; the batch itself is out of scope here
 
     monkeypatch.setattr(cli_image, "apply_tool_option", fake_apply)
-    monkeypatch.setattr(cli_image, "_execute_t2i_batch", fake_exec)
+    monkeypatch.setattr(cli_image, "_resolve_profile", lambda _profile: "p")
+    monkeypatch.setattr(cli_image, "default_project", lambda *_args: None)
+    monkeypatch.setattr(cli_image, "_make_provider_dir", stop_after_tools)
 
     result = _invoke_t2i(["one", "two", "--tool", "creative-director"])
 
-    assert result.exit_code == 0
-    # The tool is applied once per prompt (no single-prompt rejection).
+    assert result.exit_code == 0, result.output
+    # The tool is applied once per prompt (no single-prompt rejection); the per-item
+    # provenance is covered by test_apply_tools_to_batch_prompts_unit.
     assert calls == ["one", "two"]
-    items = captured["items"]
-    assert [it.text for it in items] == ["EXPANDED:one", "EXPANDED:two"]  # type: ignore[union-attr]
-    assert [it.original_prompt for it in items] == ["one", "two"]  # type: ignore[union-attr]
 
 
 def test_apply_tools_to_batch_prompts_unit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -415,6 +413,34 @@ def test_t2i_single_prompt_fail_fast_is_inert(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resets_at", ["2026-12-14T10:00:00+00:00", None])
+async def test_a_quota_refused_row_names_the_estimated_reset(
+    tmp_path: Path, resets_at: str | None
+) -> None:
+    """A row keeps one error string, so the estimate has to be in it (#2000)."""
+    from gflow_cli.errors import ModelQuotaReachedError
+    from gflow_cli.image_batch import BatchPromptItem, run_one_image_prompt
+
+    refusal = ModelQuotaReachedError(detail="Flow refused the submit")
+    refusal.resets_at = resets_at
+    client = MagicMock()
+    client.generate_image = AsyncMock(side_effect=refusal)
+
+    outcome = await run_one_image_prompt(
+        client=client,
+        project_id="proj",
+        idx=0,
+        item=BatchPromptItem(index=0, text="a kite", output_filename="prompt_0"),
+        output_dir=tmp_path,
+    )
+
+    expected = f"ModelQuotaReachedError: {refusal}"
+    if resets_at:
+        expected += f" (estimated reset: {resets_at})"
+    assert outcome.error == expected
+
+
+@pytest.mark.asyncio
 async def test_run_one_image_prompt_preserves_raw_prompt_in_request(tmp_path: Path) -> None:
     from gflow_cli.api.dto import GeneratedImage
     from gflow_cli.image_batch import BatchPromptItem, run_one_image_prompt, safe_prompt_preview
@@ -446,3 +472,25 @@ async def test_run_one_image_prompt_preserves_raw_prompt_in_request(tmp_path: Pa
     req = client.generate_image.await_args.kwargs["req"]
     assert req.prompt == raw_prompt
     assert safe_prompt_preview(raw_prompt) != raw_prompt
+
+
+def test_t2i_batch_records_the_new_projects_title_stripped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Flow receives the stripped title (create_project strips it), so the batch records
+    that title too, not the padded one typed (#1808)."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from gflow_cli import cli_image
+
+    batch = AsyncMock(return_value=[])
+    monkeypatch.setattr(cli_image, "_resolve_profile", lambda _profile: "p")
+    monkeypatch.setattr(cli_image, "_make_provider_dir", lambda _name: tmp_path)
+    monkeypatch.setattr(cli_image, "OperationRecorder", MagicMock())
+    monkeypatch.setattr(cli_image, "run_image_batch", batch)
+    monkeypatch.setattr(cli_image, "render_image_batch_summary", lambda *_a, **_k: 0)
+
+    result = _invoke_t2i(["one", "two", "--project-name", "  Film  ", "--out", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert batch.await_args.kwargs["project_title"] == "Film"

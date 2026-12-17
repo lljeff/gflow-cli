@@ -27,15 +27,20 @@ from gflow_cli._cli_helpers import (
     help_json_path,
     output_format_option,
     spends_credits,
+    wants_json_output,
 )
 from gflow_cli.cli_audio import audio as _audio_group
+from gflow_cli.cli_auth_upload_terms import accept_upload_terms as _accept_upload_terms
 from gflow_cli.cli_cancel import cancel as _cancel_command
 from gflow_cli.cli_capabilities import capabilities as _capabilities_command
 from gflow_cli.cli_character import character as _character_group
+from gflow_cli.cli_config import config as _config_group
 from gflow_cli.cli_credits import credits as _credits_group
 from gflow_cli.cli_data import data as _data_group
+from gflow_cli.cli_data import register_catalog_aliases
 from gflow_cli.cli_docs import docs as _docs_command
 from gflow_cli.cli_doctor import doctor as _doctor_command
+from gflow_cli.cli_feedback import feedback as _feedback_command
 from gflow_cli.cli_gen import image_gen as _image_gen_command
 from gflow_cli.cli_gen import video_gen as _video_gen_command
 from gflow_cli.cli_image import image as _image_group
@@ -50,6 +55,7 @@ from gflow_cli.cli_telemetry import telemetry as _telemetry_group
 from gflow_cli.cli_tools import tools as _tools_group
 from gflow_cli.cli_update import update as _update_command
 from gflow_cli.cli_video import video as _video_group
+from gflow_cli.cli_voice import voice as _voice_group
 from gflow_cli.config import get_settings, warn_if_removed_gemini_key_set
 from gflow_cli.observability import DEBUG_LEVEL, configure_logging
 from gflow_cli.update_check import UpdateNotice, maybe_notify_update
@@ -159,6 +165,16 @@ class _RootGroup(telemetry.CountingGroup):
         return super().parse_args(ctx, args)
 
 
+def _exit_on_invalid_settings(ctx: click.Context, exc: PydanticValidationError) -> NoReturn:
+    """A bad GFLOW_CLI_* value fails as a config error (exit 11), not a pydantic traceback."""
+    from gflow_cli.cli_config import exit_on_invalid_settings
+
+    args = ctx.meta.get(telemetry.ARGV_META, [])
+    exit_on_invalid_settings(
+        exc, as_json=wants_json_output(main, args), command=telemetry.command_name(main, args)
+    )
+
+
 @click.group(cls=_RootGroup)
 @click.version_option(__version__, "-V", "--version")
 @click.option("--verbose", "-v", is_flag=True, help="Verbose logging.")
@@ -166,34 +182,28 @@ class _RootGroup(telemetry.CountingGroup):
 def main(ctx: click.Context, verbose: bool) -> None:
     """gflow — drive Google Flow Veo I2V from the terminal."""
     # Process-boundary bootstrap. Order matters:
-    # 1. configure_logging() installs structlog processors (TTY-aware renderer,
-    #    show_locals=False exception formatter, etc.).
-    # 2. bind_contextvars() attaches process-scoped fields that flow through
-    #    every event emitted in this invocation. We bind these ONLY here —
-    #    binding inside async tasks risks cross-task leakage (spec C6).
-    try:
-        settings = get_settings()
-    except PydanticValidationError as exc:
-        # A bad GFLOW_CLI_* value (e.g. an unknown browser_engine / provider /
-        # log_level) must fail with a clear config error (exit 11), not a raw
-        # pydantic traceback. Logging is not configured yet, so render directly.
-        from gflow_cli.errors import ConfigurationError
-
-        first = exc.errors()[0]
-        field = ".".join(str(p) for p in first.get("loc", ())) or "(unknown)"
-        console.print(
-            f"[red]{ConfigurationError.title}:[/red] "
-            f"GFLOW_CLI_{field.upper()} — "
-            f"{first.get('msg', 'invalid value').removeprefix('Value error, ')}"
-        )
-        console.print("[dim]Set a valid value, or unset it to use the default.[/dim]")
-        sys.exit(11)
-    configure_logging(settings.log_format, settings.log_level)
+    # 1. bind_contextvars() attaches process-scoped fields that flow through
+    #    every event emitted in this invocation, the start-up config error's
+    #    included, so it runs first. We bind these ONLY here — binding inside
+    #    async tasks risks cross-task leakage (spec C6).
+    # 2. configure_logging() installs structlog processors (TTY-aware renderer,
+    #    exception formatters that omit frame locals, etc.).
     structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(
         cli_version=__version__,
         correlation_id=str(uuid.uuid4()),
     )
+    try:
+        settings = get_settings()
+        configure_logging(settings.log_format, settings.log_level)
+    except (PydanticValidationError, UnicodeDecodeError) as exc:
+        # `gflow config` reads the files itself, so it can show and repair the value
+        # that stops every other command; it runs with the default logging.
+        if ctx.invoked_subcommand != "config":
+            if isinstance(exc, UnicodeDecodeError):
+                raise
+            _exit_on_invalid_settings(ctx, exc)
+        configure_logging()
     if verbose:
         # Lower the structlog filter to DEBUG. We DO NOT call
         # `logging.basicConfig` — structlog owns logging in v0.4+. The
@@ -226,7 +236,7 @@ def main(ctx: click.Context, verbose: bool) -> None:
         update_notice = maybe_notify_update()
         if update_notice:
             _print_update_notice(update_notice)
-    if ctx.invoked_subcommand and ctx.invoked_subcommand != "telemetry":
+    if ctx.invoked_subcommand and ctx.invoked_subcommand not in ("telemetry", "config"):
         notice_at_command = sys.argv[1:3]
         if notice_at_command not in (["auth", "login"], ["mcp", "setup"]):
             telemetry.maybe_show_notice()
@@ -291,6 +301,21 @@ def _maybe_rename_first_profile(
     return profiles
 
 
+def _login_profile_name(profile: str | None) -> str:
+    """The profile `auth login` writes to; exits on the name Gemini history is kept under."""
+    from gflow_cli.errors import ConfigurationError, exit_code_for
+    from gflow_cli.services.image_ports import is_reserved_profile_dir
+
+    name = profile or _resolve_or_prompt(default_for_first_run="default")
+    if is_reserved_profile_dir(get_settings().profile_subdir(name)):
+        error = ConfigurationError(
+            detail=f"'{name}' is reserved for Gemini API history. Choose another profile name."
+        )
+        console.print(f"[red]{escape(str(error))}[/red]")
+        sys.exit(exit_code_for(error))
+    return name
+
+
 @spends_credits(False)
 @auth.command("login")
 @click.option(
@@ -315,7 +340,7 @@ def auth_login(profile: str | None, browser: str | None, account: str | None = N
     from gflow_cli.browser_manager import is_chrome_available
     from gflow_cli.errors import GFlowError, exit_code_for
 
-    name = profile or _resolve_or_prompt(default_for_first_run="default")
+    name = _login_profile_name(profile)
     # Resolve browser strategy: CLI > Env > auto
     selected_browser = browser or "auto"
 
@@ -333,11 +358,13 @@ def auth_login(profile: str | None, browser: str | None, account: str | None = N
 
     try:
         pdir = asyncio.run(auth_mod.login(name, browser=selected_browser))
-        if account:
+        # #773: an --account assertion, else the account a marked profile still requires.
+        required = account.strip() if account else profile_store.read_account_mismatch(pdir)
+        if required is not None:
             from gflow_cli.errors import FlowAccountChooserError
 
             actual_account = profile_store.read_account_file(pdir)
-            if actual_account is None or actual_account.lower() != account.strip().lower():
+            if actual_account is None or actual_account.lower() != required.lower():
                 held = actual_account or "nothing recorded"
                 logger.warning(
                     "auth.account_assert_failed",
@@ -347,14 +374,19 @@ def auth_login(profile: str | None, browser: str | None, account: str | None = N
                     # the event can carry is the distinction it exists to make.
                     held_recorded=actual_account is not None,
                 )
+                try:  # the next run refuses this profile until a login signs in as `required`
+                    profile_store.mark_account_mismatch(pdir, required)
+                except OSError as exc:  # the refusal below still stands
+                    logger.warning("auth.account_mismatch_mark_failed", error=type(exc).__name__)
                 raise FlowAccountChooserError(
                     detail=(
                         f"Login completed but the profile now holds '{held}', which does not "
-                        f"match required --account '{account}'. Re-run "
-                        f"`gflow auth login --profile {name} --account {account.strip()}` "
+                        f"match the required account '{required}'. Re-run "
+                        f"`gflow auth login --profile {name} --account {required}` "
                         f"while signed in as the required account."
                     )
                 )
+            profile_store.clear_account_mismatch(pdir)
     except GFlowError as e:
         # Escape: Rich silently drops an unrecognised `[...]` tag, which would
         # eat the extra out of any "install gflow-cli[extra]" hint (#813).
@@ -383,13 +415,70 @@ def auth_login(profile: str | None, browser: str | None, account: str | None = N
 
 
 @spends_credits(False)
+@auth.command("open")
+@click.option(
+    "--profile",
+    default=None,
+    help="Profile name. Defaults to the resolved default profile.",
+)
+@click.option(
+    "--browser",
+    default="auto",
+    type=click.Choice(["auto", "chrome", "internal"], case_sensitive=False),
+    help="Browser strategy ('auto' matches the profile's saved strategy).",
+)
+@click.option(
+    "--url",
+    default=None,
+    help=(
+        "Initial https:// URL to open (defaults to Flow's labs URL, "
+        "which redirects to flow.google.com)."
+    ),
+)
+def auth_open(profile: str | None, browser: str, url: str | None) -> None:
+    """Open an existing profile's browser for manual steps without auto-closing."""
+    from gflow_cli.errors import GFlowError, exit_code_for
+
+    name = profile or _resolve_or_exit()
+    try:
+        result = asyncio.run(auth_mod.open_browser(name, browser=browser.lower(), url=url))
+    except KeyboardInterrupt:
+        console.print("\n[dim]Interrupted; profile lock released.[/dim]")
+        sys.exit(130)
+    except GFlowError as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        if e.remediation_hint:
+            console.print(f"[dim]{escape(e.remediation_hint)}[/dim]")
+        sys.exit(exit_code_for(e))
+    except Exception as e:
+        from gflow_cli.data.redaction import scrub_secrets
+
+        console.print(
+            f"[red]Unexpected error opening browser: {escape(scrub_secrets(str(e)))}[/red]"
+        )
+        sys.exit(1)
+    if result.clean_teardown:
+        console.print(
+            f"[green]Browser closed.[/green] Profile released: {escape(str(result.profile_dir))}"
+        )
+    else:
+        console.print(
+            "[yellow]Browser teardown did not finish cleanly.[/yellow] "
+            "Profile lock released, but a browser process may still hold "
+            f"{escape(str(result.profile_dir))} — close any remaining Chrome window "
+            "using this profile before running gflow again."
+        )
+
+
+@spends_credits(False)
 @auth.command("status")
 @click.option("--profile", default=None)
 def auth_status(profile: str | None) -> None:
     """Show whether a profile has a saved session and verify it against Flow.
 
     Probes the Flow session endpoint with the profile's cookies (no browser,
-    no credits). Exits 0 when the session is verified, 1 otherwise.
+    no credits). Exits 0 when the session is verified, 1 otherwise, and 38 when
+    a failed `gflow auth login --account` marked the profile.
     """
     name = profile or _resolve_or_exit()
     s = auth_mod.status(name)
@@ -406,19 +495,25 @@ def auth_status(profile: str | None) -> None:
             f"Run [bold]gflow auth login --profile {name}[/bold].",
         )
         sys.exit(1)
+    from gflow_cli.errors import FlowAccountChooserError
+
+    try:  # #773: a marked profile holds the wrong account, whatever Flow says of the session
+        profile_store.refuse_if_account_mismatch(auth_mod.profile_dir(name))
+    except FlowAccountChooserError as exc:
+        sys.exit(_handle_gflow_error(exc, cli_command="auth status"))
 
     # Files on disk say nothing about whether the session still works — prove
     # it (issue #471). Fail-closed: only a verified session exits 0.
     from gflow_cli.auth import verification
 
     console.print("[dim]Probing Flow session (may take up to ~2 min on a slow network)...[/dim]")
-    from gflow_cli.errors import ProfileLockedError
+    from gflow_cli.errors import ConfigurationError, ProfileLockedError
 
     try:
         status_result = asyncio.run(
             verification.verify_flow_profile(auth_mod.profile_dir(name), source="status")
         )
-    except ProfileLockedError as exc:
+    except (ConfigurationError, ProfileLockedError) as exc:
         # #1400: held by another gflow process or a Chrome window; its own hint says which.
         sys.exit(_handle_gflow_error(exc, cli_command="auth status"))
     if not status_result.authenticated:
@@ -479,12 +574,12 @@ def _render_renew_row(
         console.print(
             f"[dim]{name}: in use by another gflow process or a Chrome window — skipped.[/dim]"
         )
-    elif r["result"] in ("engine_downgrade", "launch_error"):
-        reason = (
-            "profile was written by a newer browser"
-            if r["result"] == "engine_downgrade"
-            else "the browser could not start"
-        )
+    elif r["result"] in ("engine_downgrade", "launch_error", "configuration_error"):
+        reason = {
+            "engine_downgrade": "profile was written by a newer browser",
+            "launch_error": "the browser could not start",
+            "configuration_error": "the browser setting is not usable",
+        }[r["result"]]
         console.print(f"[yellow]{name}: {reason} — skipped.[/yellow]")
         if r["hint"]:
             console.print(f"[dim]{escape(r['hint'])}[/dim]")
@@ -505,6 +600,9 @@ def _render_renew_row(
             f"[yellow]{name}: not renewed — {reason}.[/yellow] Retry later; if it "
             f"persists, run [bold]gflow auth login --profile {name}[/bold].",
         )
+    elif r["result"] == "account_mismatch":
+        console.print(f"[red]{name}: not renewed — signed in as the wrong account.[/red]")
+        console.print(f"[dim]{escape(r['hint'] or '')}[/dim]")
     elif r["result"] == FlowSessionOutcome.PROFILE_UNAVAILABLE.value:
         console.print(
             f"[yellow]{name}: the session check could not run on this machine.[/yellow] "
@@ -526,22 +624,22 @@ def _render_renew_results(
     results: list[dict[str, Any]],
     output_format: str,
     authenticated: str,
-    failed: bool,
+    exit_code: int,
     console: Console,
 ) -> None:
     if output_format == "json":
         click.echo(json.dumps(results))
-        sys.exit(1 if failed else 0)
+        sys.exit(exit_code)
     elif output_format == "id":
         for r in results:
             if r["result"] == authenticated:
                 click.echo(r["profile"])
-        sys.exit(1 if failed else 0)
+        sys.exit(exit_code)
 
     about = "see KNOWN_ISSUES.md, 'Every command lands on flow.google.com/about'"
     for r in results:
         _render_renew_row(r, authenticated, about, console)
-    sys.exit(1 if failed else 0)
+    sys.exit(exit_code)
 
 
 @spends_credits(False)
@@ -558,7 +656,10 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
     an account Flow holds at its public /about page, still needs `gflow auth login`.
 
     Exits 0 when every renewed profile verifies, 1 otherwise. A profile that
-    another gflow process is using is skipped, not failed.
+    another gflow process is using is skipped, not failed. A profile a failed
+    `gflow auth login --account` marked is not renewed, and the exit is 38.
+    A profile whose browser setting is not usable (for example `CHROME_BINARY`) is reported
+    and the others still renew; the exit is then 11.
     """
     import json
 
@@ -566,7 +667,7 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
 
     from gflow_cli.auth import renew
     from gflow_cli.auth.verification import FlowSessionOutcome
-    from gflow_cli.errors import ProfileEngineDowngradeError, ProfileLockedError
+    from gflow_cli.errors import ConfigurationError, ProfileEngineDowngradeError, ProfileLockedError
 
     def _refuse(message: str, code: int) -> NoReturn:
         if as_json:
@@ -595,16 +696,26 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
         if not (s["exists"] and s["cookies_present"]):
             row["result"] = FlowSessionOutcome.NO_SESSION.value
             continue
+        pdir = auth_mod.profile_dir(name)
+        if (required := profile_store.read_account_mismatch(pdir)) is not None:  # #773
+            row["result"] = "account_mismatch"
+            row["hint"] = profile_store.account_mismatch_error(pdir, required).remediation_hint
+            continue
         if not (as_json or output_format == OutputFormat.ID.value):
             console.print(f"[dim]Renewing {escape(name)}...[/dim]")
         try:
-            renewal = asyncio.run(renew.renew_profile(auth_mod.profile_dir(name)))
+            renewal = asyncio.run(renew.renew_profile(pdir))
         except ProfileLockedError:
             row["result"] = "in_use"
             continue
         except ProfileEngineDowngradeError as exc:
             row["result"] = "engine_downgrade"
             row["hint"] = exc.remediation_hint
+            continue
+        except ConfigurationError as exc:
+            # Like a launch error: this profile's row, and the other profiles still renew.
+            row["result"] = "configuration_error"
+            row["hint"] = " ".join(p for p in (exc.detail, exc.remediation_hint) if p)
             continue
         except PlaywrightError as exc:
             # The browser never started: the user's own Chrome holds the profile, or
@@ -620,7 +731,10 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
         row["result"] = renewal.result
 
     failed = any(r["result"] not in (authenticated, "in_use") for r in results)
-    _render_renew_results(results, output_format, authenticated, failed, console)
+    mismatched = any(r["result"] == "account_mismatch" for r in results)
+    misconfigured = any(r["result"] == "configuration_error" for r in results)
+    exit_code = 38 if mismatched else 11 if misconfigured else int(failed)
+    _render_renew_results(results, output_format, authenticated, exit_code, console)
 
 
 @spends_credits(False)
@@ -715,14 +829,19 @@ def _resolve_or_prompt(default_for_first_run: str) -> str:
         )
 
 
+auth.add_command(_accept_upload_terms)
 main.add_command(_cancel_command)
 main.add_command(_audio_group)
+main.add_command(_voice_group)
 main.add_command(_capabilities_command)
 main.add_command(_character_group)
+main.add_command(_config_group)
 main.add_command(_credits_group)
 main.add_command(_data_group)
+register_catalog_aliases(main)
 main.add_command(_doctor_command)
 main.add_command(_docs_command)
+main.add_command(_feedback_command)
 main.add_command(_update_command)
 main.add_command(_movie_group)
 main.add_command(_project_group)
@@ -768,6 +887,10 @@ _no_spend_option = click.option(
 def _activate_no_spend(no_spend: bool) -> None:
     if no_spend:
         os.environ["GFLOW_MCP_NO_SPEND"] = "1"
+    from gflow_cli.mcp.server import no_spend_active  # noqa: PLC0415 - the server's own reader
+
+    # Stated whatever the source (flag, environment or .env), so a .env setting shows (#1700).
+    if no_spend_active():
         sys.stderr.write("[gflow] no-spend mode: generate tools not registered\n")
 
 
@@ -899,8 +1022,9 @@ def serve(port: int, host: str, profile: str | None, transport: str, no_spend: b
     Foundation for Gflow Studio and external API consumers:
       • MCP Streamable HTTP at /mcp — the current spec transport (default)
       • MCP-SSE at /sse — DEPRECATED (--transport sse), one cycle only
-      • OpenAI-compatible POST /v1/images/generations — Flow image models
-        only, b64_json responses (docs/MCP.md)
+      • OpenAI-compatible POST /v1/images/generations and /v1/images/edits,
+        GET /v1/models — Flow image models only, b64_json responses
+        (docs/MCP.md)
       • REST /api/v1/* — CRUD + generation queue (planned)
       • Background FlowWorker — sequential generation (planned)
 

@@ -6,6 +6,7 @@ bodies are unchanged.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, cast
 from urllib.parse import quote
@@ -13,30 +14,38 @@ from urllib.parse import quote
 import structlog
 
 from gflow_cli.api import routes
+from gflow_cli.api._flow_generation import (
+    _validate_fife_final_url,  # pyright: ignore[reportPrivateUsage]
+)
 from gflow_cli.api._flow_media_edit import MediaEditSurface
 from gflow_cli.api._flow_session import _APPLICATION_JSON, JsonObject  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.api._flow_workspace import (
     _MIGRATED_FLOW_HOST,  # pyright: ignore[reportPrivateUsage]
+    _read_magic_header,  # pyright: ignore[reportPrivateUsage]
     _unwrap_trpc,  # pyright: ignore[reportPrivateUsage]
     validate_image_file,
 )
 from gflow_cli.api.character import (
     Character,
     CharacterImageRequest,
+    CharacterNotFoundError,
     parse_characters,
 )
 from gflow_cli.api.dto import (
     GeneratedImage,
 )
+from gflow_cli.api.transports.migrated_character import READ_SETTLE_S
 from gflow_cli.errors import (
     AuthExpiredError,
     ConfigurationError,
     WireFormatError,
 )
-from gflow_cli.paths import character_output_path
+from gflow_cli.paths import character_output_path, extension_from_magic
+from gflow_cli.services.catalog_sync import ZZL0ZE_LARGEST_MEASURED
 from gflow_cli.storage import AnyPath
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from gflow_cli.api.transports.migrated_character import CreatedCharacter, ProjectRead
@@ -44,8 +53,64 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
+#: How long a workflow missing from ``Zzl0ze`` is re-read before it is given up (#1811):
+#: the character editor's own settle window for the same lag.
+_MEDIA_ID_SETTLE_S = READ_SETTLE_S
+_MEDIA_ID_REREAD_S = 5.0
+#: Bounded retry window when a generated slot workflow has not yet appeared on the entity (#1938).
+_ENTITY_READBACK_SETTLE_S = 15.0
+_ENTITY_READBACK_INTERVAL_S = 2.0
+_SLOT_DOWNLOAD_RETRY_S = 1.5
+
+
+def _full_size_media_url(url: str) -> str:
+    """Request the original-size (``=s0``) form of an ``/asb/`` URL (#1940).
+
+    A sized URL has its spec replaced (the agent-only composer's rule); a bare one gets
+    ``=s0``. Non-``/asb/`` and query/fragment URLs are left unchanged."""
+    from gflow_cli.api.transports.agent_only_composer import (  # noqa: PLC0415
+        _full_size_src,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    if (sized := _full_size_src(url)) != url:
+        return sized
+    if not url.startswith("https://") or "?" in url or "#" in url:
+        return url
+    _, sep, tail = url.partition("/asb/")
+    if not sep or not tail or "=" in tail:
+        return url
+    return f"{url}=s0"
+
+
+def _labs_primary_media_id(listing: JsonObject, workflow_id: str) -> str | None:
+    """*workflow_id*'s ``metadata.primaryMediaId`` in a ``projectInitialData`` listing."""
+    contents = _unwrap_trpc(listing).get("projectContents")
+    if not isinstance(contents, dict):
+        return None
+    raw_workflows = cast("JsonObject", contents).get("workflows")
+    if not isinstance(raw_workflows, list):
+        return None
+    for entry in cast("list[object]", raw_workflows):
+        if not isinstance(entry, dict) or cast("JsonObject", entry).get("name") != workflow_id:
+            continue
+        metadata = cast("JsonObject", entry).get("metadata")
+        media = (
+            cast("JsonObject", metadata).get("primaryMediaId")
+            if isinstance(metadata, dict)
+            else None
+        )
+        if isinstance(media, str) and media:
+            return media
+    return None
+
+
 class CharacterSurface(MediaEditSurface):
     """Character surface: character entities and character image generation."""
+
+    #: The last ``Zzl0ze`` read, kept for the media-id lookup that follows a read-back (#1811).
+    _fresh_project_read: tuple[str, ProjectRead] | None = None
+    #: Media id -> URL from the last ``Zzl0ze`` read, tried before the labs media route (#1940).
+    _last_project_media_urls: tuple[str, Mapping[str, str]] | None = None
 
     # --- Character entity API (issue #145) -----------------------------------
 
@@ -78,14 +143,21 @@ class CharacterSurface(MediaEditSurface):
 
         page = await self._checkout_page()
         try:
-            return await migrated_character.read_project(page, project_id)
+            read = await migrated_character.read_project(page, project_id)
         finally:
             self._checkin_page(page)
+        self._fresh_project_read = (project_id, read)
+        return read
+
+    def _take_fresh_read(self, project_id: str) -> ProjectRead | None:
+        """The last ``Zzl0ze`` read of *project_id*, once; ``None`` when there is none."""
+        fresh, self._fresh_project_read = self._fresh_project_read, None
+        return fresh[1] if fresh is not None and fresh[0] == project_id else None
 
     async def list_characters(
         self, project_id: str, *, migrated_read: bool = True
     ) -> list[Character]:
-        """Return all CHARACTER entities in *project_id*.
+        """Return the CHARACTER entities in *project_id* (on flow.google.com, not those in Trash).
 
         Maps to ``GET .../trpc/flow.projectInitialData?input=…``, and to
         ``flow.google.com``'s ``Zzl0ze`` project read when that route refuses
@@ -93,12 +165,20 @@ class CharacterSurface(MediaEditSurface):
         Pass ``migrated_read=False`` to keep the ``projectInitialData`` read only.
         Session-cookie auth.  FREE — no reCAPTCHA, no credit.
         """
+        chars, _ = await self._list_characters(project_id, migrated_read=migrated_read)
+        return chars
+
+    async def _list_characters(
+        self, project_id: str, *, migrated_read: bool = True
+    ) -> tuple[list[Character], str]:
+        route = "batchexecute:Zzl0ze"
         if not migrated_read or self.settings.flow_host != _MIGRATED_FLOW_HOST:
             trpc_input = json.dumps({"json": {"projectId": project_id}}, separators=(",", ":"))
             url = f"{routes.PROJECT_INITIAL_DATA_URL}?input={quote(trpc_input, safe='')}"
             try:
                 data = await self._get_json(url, route_name="projectInitialData")
                 chars = parse_characters(_unwrap_trpc(data))
+                route = "projectInitialData"
             except (AuthExpiredError, WireFormatError) as exc:
                 if not migrated_read or not self._labs_project_route_refused(
                     exc, event="character.labs_route_refused"
@@ -108,7 +188,7 @@ class CharacterSurface(MediaEditSurface):
         else:
             chars = list((await self._read_migrated_project(project_id)).characters)
         logger.debug("character.list_fetched", project_id=project_id, count=len(chars))
-        return chars
+        return chars, route
 
     async def get_character(
         self,
@@ -119,9 +199,9 @@ class CharacterSurface(MediaEditSurface):
     ) -> Character:
         """Fetch a single :class:`Character` by ``entity_id`` or ``name``.
 
-        Raises :class:`~gflow_cli.errors.ConfigurationError` when:
-        * no character matches (``entity_id`` / ``name`` not found), or
-        * multiple characters share the same ``name`` (ambiguous).
+        On flow.google.com, a missing active character raises
+        :class:`~gflow_cli.api.character.CharacterNotFoundError`. A labs.google miss or an
+        ambiguous name raises :class:`~gflow_cli.errors.ConfigurationError`.
 
         Exactly one of ``entity_id`` or ``name`` must be supplied.
 
@@ -131,23 +211,32 @@ class CharacterSurface(MediaEditSurface):
         if entity_id is None and name is None:
             msg = "Provide either entity_id or name"
             raise ValueError(msg)
-        chars = await self.list_characters(project_id)
+        chars, route = await self._list_characters(project_id)
         if entity_id is not None:
             match = [c for c in chars if c.entity_id == entity_id]
         else:
             match = [c for c in chars if c.display_name == name]
         if not match:
             lookup = entity_id if entity_id is not None else repr(name)
-            raise ConfigurationError(
-                detail=f"character not found: {lookup}",
-                route="projectInitialData",
-                remediation_hint="Run `gflow character list` to see available characters.",
+            if route == "projectInitialData":
+                raise ConfigurationError(
+                    detail=f"character not found: {lookup}",
+                    route=route,
+                    remediation_hint="Run `gflow character list` to see available characters.",
+                )
+            raise CharacterNotFoundError(
+                detail=f"No active character matches {lookup}.",
+                route=route,
+                remediation_hint=(
+                    "Run `gflow character list` to see available characters; a removed "
+                    "character may be in the project's Trash on flow.google.com."
+                ),
             )
         if len(match) > 1:
             ids = ", ".join(c.entity_id for c in match)
             raise ConfigurationError(
                 detail=f"ambiguous character name {name!r} matches multiple entities: {ids}",
-                route="projectInitialData",
+                route=route,
                 remediation_hint="Use --entity-id to select one character unambiguously.",
             )
         return match[0]
@@ -256,6 +345,57 @@ class CharacterSurface(MediaEditSurface):
         finally:
             self._checkin_page(page)
 
+    async def create_character_from_prompts(
+        self,
+        project_id: str,
+        *,
+        name: str,
+        face_prompt: str,
+        body_prompt: str | None = None,
+        voice: str | None = None,
+        personality: str | None = None,
+        format_prompt: bool = False,
+        locale: str | None = None,
+    ) -> CreatedCharacter:
+        """Generate a character from prompts on flow.google.com's character editor (#1587).
+
+        Costs image quota, never credits."""
+        from gflow_cli.api.transports import migrated_character  # noqa: PLC0415
+
+        if self.settings.flow_host == "labs.google":
+            raise ConfigurationError(
+                detail="generating a character in flow.google.com's character editor; "
+                "GFLOW_CLI_FLOW_HOST pins labs.google, where the labs saga runs instead (#1587)"
+            )
+        page = await self._checkout_page()
+        try:
+            return await migrated_character.create_from_prompts(
+                page,
+                project_id,
+                name=name,
+                face_prompt=face_prompt,
+                body_prompt=body_prompt,
+                personality=personality,
+                voice=voice,
+                format_prompt=format_prompt,
+                locale=locale,
+            )
+        finally:
+            self._checkin_page(page)
+
+    async def trash_character(self, project_id: str, entity_id: str) -> None:
+        """Move one character to Flow's Trash on the migrated host.
+
+        The character stays restorable from the project's Trash in Flow.  FREE.
+        """
+        from gflow_cli.api.transports import migrated_character  # noqa: PLC0415
+
+        page = await self._checkout_page()
+        try:
+            await migrated_character.trash_character(page, project_id, entity_id)
+        finally:
+            self._checkin_page(page)
+
     async def delete_characters(self, project_id: str, entity_ids: list[str]) -> None:
         """Delete one or more CHARACTER entities from *project_id*.
 
@@ -304,40 +444,157 @@ class CharacterSurface(MediaEditSurface):
         except Exception as e:
             await self._raise_with_incident(e, phase="character_generation")
 
-    async def _workflow_primary_media_id(self, project_id: str, workflow_id: str) -> str | None:
-        """Flow's own ``metadata.primaryMediaId`` for *workflow_id*, or ``None``.
+    async def _zzl0ze_primary_media_id(
+        self, project_id: str, workflow_id: str, read: ProjectRead | None, *, wait: bool
+    ) -> str | None:
+        """*workflow_id*'s primary media id from ``Zzl0ze``'s item slot.
 
-        Read from the project listing rather than inferred, because inferring it
-        is what corrupted a body workflow: the entity exposes one thumbnail id,
-        and reusing it across slots wrote the portrait's media onto the body.
-        Best-effort — a listing fault leaves the caller to fall back.
-        """
+        Reads lag writes by up to about a minute, so with *wait* a workflow not listed yet
+        is read again every :data:`_MEDIA_ID_REREAD_S` until :data:`_MEDIA_ID_SETTLE_S`
+        passes, as the character editor waits; a failed re-read keeps the window open.
+        *read*, when given, is the first read."""
+        if read is None:
+            read = await self._read_migrated_project(project_id)
+            self._fresh_project_read = None
+        self._last_project_media_urls = (project_id, read.media_urls)
+        if media_id := read.primary_media_ids.get(workflow_id):
+            return media_id
+        if not wait:
+            return None
+        if read.item_count >= ZZL0ZE_LARGEST_MEASURED:
+            # A first page at the measured size: a re-read returns the same page.
+            logger.warning(
+                "character.workflow_media_listing_capped",
+                project_id=project_id,
+                workflow_id=workflow_id,
+                item_count=read.item_count,
+            )
+            return None
+        logger.info(
+            "character.workflow_media_waiting",
+            project_id=project_id,
+            workflow_id=workflow_id,
+            settle_s=_MEDIA_ID_SETTLE_S,
+        )
+        return await self._reread_until_listed(project_id, workflow_id)
+
+    async def _reread_until_listed(self, project_id: str, workflow_id: str) -> str | None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _MEDIA_ID_SETTLE_S
+        while loop.time() < deadline:
+            await asyncio.sleep(_MEDIA_ID_REREAD_S)
+            try:
+                read = await self._read_migrated_project(project_id)
+            except Exception:  # noqa: BLE001 - one failed re-read does not end the window
+                logger.info("character.workflow_media_reread_failed", exc_info=True)
+                continue
+            finally:
+                self._fresh_project_read = None
+            self._last_project_media_urls = (project_id, read.media_urls)
+            if media_id := read.primary_media_ids.get(workflow_id):
+                return media_id
+        logger.warning(
+            "character.workflow_media_unlisted",
+            project_id=project_id,
+            workflow_id=workflow_id,
+            settle_s=_MEDIA_ID_SETTLE_S,
+        )
+        return None
+
+    async def _read_primary_media_id(
+        self, project_id: str, workflow_id: str, *, wait: bool
+    ) -> str | None:
+        # A Zzl0ze read just made for this project means the labs listing was refused (or
+        # the host is pinned): reuse it and do not ask labs again (#1811).
+        fresh = self._take_fresh_read(project_id)
+        if fresh is not None or self.settings.flow_host == _MIGRATED_FLOW_HOST:
+            return await self._zzl0ze_primary_media_id(project_id, workflow_id, fresh, wait=wait)
         try:
             listing = await self.fetch_project_listing(project_id)
+        except (AuthExpiredError, WireFormatError) as exc:
+            if not self._labs_project_route_refused(exc, event="character.labs_route_refused"):
+                raise
+            return await self._zzl0ze_primary_media_id(project_id, workflow_id, None, wait=wait)
+        return _labs_primary_media_id(listing, workflow_id)
+
+    async def workflow_primary_media_id(
+        self, project_id: str, workflow_id: str, *, wait: bool = True
+    ) -> str | None:
+        """Flow's own primary media id for *workflow_id*, or ``None``.
+
+        Read from Flow rather than inferred, because inferring it is what
+        corrupted a body workflow: the entity exposes one thumbnail id, and
+        reusing it across slots wrote the portrait's media onto the body.
+        Best-effort — any fault leaves the caller to fall back. The labs listing
+        answers 401/404 on an account served flow.google.com; there, and under
+        ``flow_host=flow.google.com``, the id comes from ``Zzl0ze``'s item slot
+        instead (#1811), as :meth:`_list_characters` routes. When no read yields
+        it, the saga reports the empty id as a ``character_media_unread`` warning.
+        ``wait=False`` reads once and does not wait for ``Zzl0ze`` to list it.
+        """
+        try:
+            return await self._read_primary_media_id(project_id, workflow_id, wait=wait)
         except Exception:  # noqa: BLE001 - diagnostic read, never fatal
-            logger.warning("character.workflow_media_lookup_failed", exc_info=True)
+            logger.warning(
+                "character.workflow_media_lookup_failed",
+                project_id=project_id,
+                workflow_id=workflow_id,
+                exc_info=True,
+            )
             return None
-        payload = _unwrap_trpc(listing)
-        contents = payload.get("projectContents")
-        if not isinstance(contents, dict):
-            return None
-        raw_workflows = cast("JsonObject", contents).get("workflows")
-        if not isinstance(raw_workflows, list):
-            return None
-        workflows = cast("list[object]", raw_workflows)
-        for entry in workflows:
-            if not isinstance(entry, dict):
-                continue
-            record = cast("JsonObject", entry)
-            if record.get("name") != workflow_id:
-                continue
-            metadata = record.get("metadata")
-            if not isinstance(metadata, dict):
-                continue
-            media = cast("JsonObject", metadata).get("primaryMediaId")
-            if isinstance(media, str) and media:
-                return media
-        return None
+
+    async def _read_character_slot_entity(
+        self,
+        *,
+        project_id: str,
+        entity_id: str,
+        image_reference_index: int,
+    ) -> Character | None:
+        """Re-read *entity_id* until the slot is bound, for about 15 s (#1938).
+
+        The deadline is checked between reads only: a slow read is never cancelled.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _ENTITY_READBACK_SETTLE_S
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                character = await self.get_character(project_id, entity_id=entity_id)
+            except Exception:  # noqa: BLE001 - a rescue must not mask the real error
+                if loop.time() >= deadline:
+                    logger.warning(
+                        "character.result_read_back_failed",
+                        entity_id=entity_id,
+                        exc_info=True,
+                    )
+                    return None
+                logger.info(
+                    "character.result_read_back_retry",
+                    entity_id=entity_id,
+                    attempt=attempt,
+                    error_in_read=True,
+                )
+            else:
+                bound = len(character.workflow_ids or ())
+                if bound > image_reference_index:
+                    return character
+                if loop.time() >= deadline:
+                    logger.info(
+                        "character.result_read_back_empty",
+                        entity_id=entity_id,
+                        bound_workflows=bound,
+                        image_reference_index=image_reference_index,
+                    )
+                    return None
+                logger.info(
+                    "character.result_read_back_retry",
+                    entity_id=entity_id,
+                    attempt=attempt,
+                    bound_workflows=bound,
+                    image_reference_index=image_reference_index,
+                )
+            await asyncio.sleep(max(0.0, min(_ENTITY_READBACK_INTERVAL_S, deadline - loop.time())))
 
     async def _character_slot_from_entity(
         self,
@@ -358,64 +615,168 @@ class CharacterSurface(MediaEditSurface):
         read-back itself is swallowed for the same reason — it is a rescue
         attempt, and it must never displace the failure the user came to see.
         """
-        try:
-            character = await self.get_character(project_id, entity_id=entity_id)
-        except Exception:  # noqa: BLE001 - a rescue must not mask the real error
-            logger.warning(
-                "character.result_read_back_failed",
-                entity_id=entity_id,
-                exc_info=True,
-            )
+        character = await self._read_character_slot_entity(
+            project_id=project_id,
+            entity_id=entity_id,
+            image_reference_index=image_reference_index,
+        )
+        if character is None:
             return None
         workflow_ids = tuple(character.workflow_ids or ())
-        if len(workflow_ids) <= image_reference_index:
-            logger.info(
-                "character.result_read_back_empty",
-                entity_id=entity_id,
-                bound_workflows=len(workflow_ids),
-                image_reference_index=image_reference_index,
-            )
+        # A slice, not a subscript: a missing slot reads as None and cannot raise.
+        workflow_id = next(iter(workflow_ids[image_reference_index:]), None)
+        if workflow_id is None:
             return None
-        workflow_id = workflow_ids[image_reference_index]
         # Each workflow carries its OWN primaryMediaId; the entity carries only the
         # thumbnail. Handing the thumbnail to every slot made the body slot claim
         # the face's media, and the saga's commit_workflow then PATCHed that id
         # onto the body workflow — corrupting it (observed live 2026-09-06).
         # Reading Flow's value instead makes that commit a no-op.
-        media_id = await self._workflow_primary_media_id(project_id, workflow_id) or ""
-        if not media_id and image_reference_index == 0:
-            # Slot 0 IS the thumbnail by definition, so it is a safe last resort.
-            media_id = character.thumbnail_media_id or ""
+        # Slot 0 IS the thumbnail by definition, so with one in hand it is not waited for.
+        thumbnail = character.thumbnail_media_id if image_reference_index == 0 else None
+        media_id = (
+            await self.workflow_primary_media_id(project_id, workflow_id, wait=not thumbnail)
+            or thumbnail
+            or ""
+        )
 
         # The ids are the character; the file is a convenience. Download it so
         # `--out-file` and `image_paths` behave the same on both hosts, but never
         # let a CDN hiccup cost the user a generation they already spent quota
         # on — a failed fetch degrades to `None`, it does not raise.
         #
-        # `media.getMediaUrlRedirect` is a labs route, and migrated_composer
-        # records it 404-ing for a migrated media id. That was measured on a
-        # VIDEO id and does not generalise: probed live 2026-09-06 against this
-        # path's own portrait id, it answered HTTP 200 with 696 767 bytes of
-        # JFIF. Re-probe before assuming either way for a new media kind.
+        # `media.getMediaUrlRedirect` is a labs route. It answered HTTP 200 for this
+        # path's portrait id on 2026-09-06, but a live character-create e2e later saw
+        # it answer 401 (#1940), so the URL from the project's own `Zzl0ze` read is
+        # tried first and again after a labs refusal.
         local_path: AnyPath | None = None
         if media_id:
+            local_path = await self._download_character_slot_image(
+                project_id=project_id,
+                entity_id=entity_id,
+                slot=image_reference_index,
+                media_id=media_id,
+            )
+        return workflow_id, media_id, local_path
+
+    async def _migrated_media_url(self, project_id: str, media_id: str) -> str | None:
+        """Resolve *media_id*'s authorized HTTPS URL from a ``Zzl0ze`` read (#1940)."""
+        read = self._take_fresh_read(project_id)
+        if read is None:
+            read = await self._read_migrated_project(project_id)
+            self._fresh_project_read = None
+        self._last_project_media_urls = (project_id, read.media_urls)
+        return read.media_urls.get(media_id)
+
+    async def _download_migrated(self, url: str, out_path: Path) -> AnyPath:
+        """Fetch a ``Zzl0ze`` media URL at original size (#1940).
+
+        SSRF guard: the URL comes off the wire and is fetched with session cookies, so its
+        host, and the host its redirects end on, must be one of Google's download hosts.
+        """
+        _validate_fife_final_url(url)
+        path = await self.download(_full_size_media_url(url), out_path, check_final_host=True)
+        # A redirect can end on a 200 page that is not the image (a sign-in page).
+        if extension_from_magic(_read_magic_header(path)) is None:
+            path.unlink(missing_ok=True)
+            msg = "Zzl0ze media URL returned a body that is not an image"
+            raise ValueError(msg)
+        return path
+
+    async def _download_migrated_with_retry(
+        self,
+        *,
+        project_id: str,
+        entity_id: str,
+        slot: int,
+        media_id: str,
+        out_path: Path,
+        initial_url: str,
+    ) -> AnyPath | None:
+        """Fetch *initial_url* and retry once with a fresh ``Zzl0ze`` URL (#1938)."""
+        _validate_fife_final_url(initial_url)
+        try:
+            return await self._download_migrated(initial_url, out_path)
+        except Exception as exc:  # noqa: BLE001 - never log signed URLs
+            logger.info(
+                "character.result_read_back_download_retry",
+                entity_id=entity_id,
+                slot=slot,
+                error_type=type(exc).__name__,
+            )
+        await asyncio.sleep(_SLOT_DOWNLOAD_RETRY_S)
+        self._last_project_media_urls = None
+        if refreshed := await self._migrated_media_url(project_id, media_id):
             try:
-                local_path = await self.download(
-                    media_id,
-                    character_output_path(
-                        self.settings.output_dir,
-                        entity_id=entity_id,
-                        slot=image_reference_index,
-                    ),
-                )
-            except Exception:  # noqa: BLE001 - a missing file never loses the ids
+                return await self._download_migrated(refreshed, out_path)
+            except Exception as retry_exc:  # noqa: BLE001 - never log signed URLs
                 logger.warning(
                     "character.result_read_back_download_failed",
                     entity_id=entity_id,
-                    slot=image_reference_index,
-                    exc_info=True,
+                    slot=slot,
+                    error_type=type(retry_exc).__name__,
                 )
-        return workflow_id, media_id, local_path
+        return None
+
+    async def _download_character_slot_image(
+        self,
+        *,
+        project_id: str,
+        entity_id: str,
+        slot: int,
+        media_id: str,
+    ) -> AnyPath | None:
+        """Download a character slot image, falling back to ``Zzl0ze`` on labs 401/404 (#1940)."""
+        try:
+            out_path = character_output_path(
+                self.settings.output_dir,
+                entity_id=entity_id,
+                slot=slot,
+            )
+            cached = self._last_project_media_urls
+            if cached is not None and cached[0] == project_id:
+                if migrated_url := cached[1].get(media_id):
+                    try:
+                        return await self._download_migrated(migrated_url, out_path)
+                    except Exception as exc:  # noqa: BLE001 - fall through to media-ID route
+                        logger.warning(
+                            "character.cached_media_url_download_failed",
+                            entity_id=entity_id,
+                            slot=slot,
+                            error_type=type(exc).__name__,
+                        )
+            try:
+                return await self.download(media_id, out_path)
+            except (AuthExpiredError, WireFormatError) as exc:
+                refused = self._labs_project_route_refused(
+                    exc, event="character.media_labs_route_refused"
+                ) or (self.settings.flow_host == _MIGRATED_FLOW_HOST and exc.status in (401, 404))
+                if not refused:
+                    raise
+                if migrated_url := await self._migrated_media_url(project_id, media_id):
+                    return await self._download_migrated_with_retry(
+                        project_id=project_id,
+                        entity_id=entity_id,
+                        slot=slot,
+                        media_id=media_id,
+                        out_path=out_path,
+                        initial_url=migrated_url,
+                    )
+                logger.warning(
+                    "character.result_read_back_download_failed",
+                    entity_id=entity_id,
+                    slot=slot,
+                    reason="migrated_media_url_missing",
+                )
+                return None
+        except Exception:  # noqa: BLE001 - a missing file never loses the ids
+            logger.warning(
+                "character.result_read_back_download_failed",
+                entity_id=entity_id,
+                slot=slot,
+                exc_info=True,
+            )
+            return None
 
     async def _generate_character_image_impl(
         self,

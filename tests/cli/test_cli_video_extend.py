@@ -1132,6 +1132,8 @@ async def test_the_store_is_closed_even_when_the_session_fails(
         def close(self) -> None:
             closed.append(True)
 
+    # This test isolates session cleanup; the provider guard has its own catalog lookup.
+    monkeypatch.setattr("gflow_cli.cli_video.refuse_provider_media", lambda *_a, **_kw: None)
     monkeypatch.setattr("gflow_cli.cli_video.DataStore.open", lambda _p: _Store())
     monkeypatch.setattr("gflow_cli.cli_video.DataRepository", lambda _s: object())
     monkeypatch.setattr("gflow_cli.cli_video.OperationRecorder", lambda *_a, **_kw: object())
@@ -1606,9 +1608,11 @@ async def test_migrated_session_in_place_drives_write_and_read_paths(
         assert new_lf.sha256 is not None
         assert verified_local_path(new_lf) == new_file.resolve()
 
+        # A clip is never an MCP reference image (#1540); its ref metadata still meets here.
         mcp_path, err = _resolve_ref_local_path(repo, "p", MEDIA)
-        assert err is None
-        assert mcp_path == str(new_file.resolve())
+        assert mcp_path is None
+        assert err is not None
+        assert err["error"]["title"] == "Video Clip As Reference"
 
         entry = _ref_meta_entry(asset)
         assert entry["local_path"] == str(new_file.resolve())

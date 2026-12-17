@@ -17,6 +17,7 @@ import click
 import pytest
 from click.testing import CliRunner
 
+from gflow_cli.api.dto import ProjectInfo
 from gflow_cli.cli import main
 from gflow_cli.cli_gen import resolve_image_mode, resolve_video_mode
 
@@ -41,16 +42,20 @@ def test_image_routing_table(refs: bool, mode: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("initial", "end", "refs", "mode"),
+    ("initial", "end", "refs", "entities", "mode"),
     [
-        (False, False, False, "t2v"),
-        (True, False, False, "i2v"),
-        (True, True, False, "i2v"),
-        (False, False, True, "r2v"),
+        (False, False, False, False, "t2v"),
+        (True, False, False, False, "i2v"),
+        (True, True, False, False, "i2v"),
+        (False, False, True, False, "r2v"),
+        (False, False, False, True, "r2v"),  # a character alone is a reference (#1213)
+        (False, False, True, True, "r2v"),
     ],
 )
-def test_video_routing_table(initial: bool, end: bool, refs: bool, mode: str) -> None:
-    command, why = resolve_video_mode(initial=initial, end=end, refs=refs)
+def test_video_routing_table(
+    initial: bool, end: bool, refs: bool, entities: bool, mode: str
+) -> None:
+    command, why = resolve_video_mode(initial=initial, end=end, refs=refs, entities=entities)
     assert command.name == mode
     assert why
 
@@ -68,7 +73,7 @@ def test_video_routing_usage_errors(
     initial: bool, end: bool, refs: bool, needles: list[str]
 ) -> None:
     with pytest.raises(click.UsageError) as exc:
-        resolve_video_mode(initial=initial, end=end, refs=refs)
+        resolve_video_mode(initial=initial, end=end, refs=refs, entities=False)
     for needle in needles:
         assert needle in exc.value.message
 
@@ -346,7 +351,13 @@ def test_image_gen_forwards_the_same_arguments(
 @pytest.mark.parametrize(
     ("mode", "runner_name", "args"),
     [
-        ("t2v", "_run_t2v", ["a sunset", "--aspect", "16:9", "--reference-entity", "abc"]),
+        ("t2v", "_run_t2v", ["a sunset", "--aspect", "16:9"]),
+        (
+            "r2v",
+            "_run_r2v",
+            ["knight", "--reference-entity", "abc", "--reference-entity-name", "Bo"],
+        ),
+        ("r2v", "_run_r2v", ["knight", "--ref", "{png}", "--reference-entity", "abc"]),
         ("i2v", "_run_i2v", ["slow pan", "--initial-frame", "{png}", "--end-frame", "{png}"]),
         ("r2v", "_run_r2v", ["knight", "--ref", "{png}", "--model", "veo-fast", "--json"]),
     ],
@@ -465,6 +476,7 @@ def test_video_gen_json_adds_the_resolved_mode(tmp_path: Path) -> None:
         patch("gflow_cli.api.client.FlowApiClient.__aexit__", new_callable=AsyncMock),
     ):
         client = MagicMock(spec=FlowApiClient)
+        client.create_project = AsyncMock(return_value=ProjectInfo(project_id="p1", title="t"))
         client.generate_video = fake_generate_video
         enter.return_value = client
         result = CliRunner().invoke(main, ["video", "generate", "a sunset", "--json"])

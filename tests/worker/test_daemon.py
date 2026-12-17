@@ -22,6 +22,7 @@ from gflow_cli.errors import (
 )
 from gflow_cli.worker.daemon import FlowWorker
 from gflow_cli.worker.queue import QueueRepository
+from tests.worker.queue_helpers import claim_and_release_task
 
 
 @dataclass
@@ -113,15 +114,15 @@ def test_queue_repository_crud(temp_db: DataStore) -> None:
 
     # 3. Claim the next pending task (atomic pending -> processing; get_next_pending_task
     #    was retired — the claim is the only read-then-transition path now).
-    claimed = repo.claim_next_pending("default", "test-claimant")
-    assert claimed is not None
-    assert claimed.task_id == "task-123"
-    assert claimed.status == "processing"
-    assert claimed.claimant == "test-claimant"
+    with repo.hold_next_pending("default", "test-claimant") as claimed:
+        assert claimed is not None
+        assert claimed.task_id == "task-123"
+        assert claimed.status == "processing"
+        assert claimed.claimant == "test-claimant"
 
     # 4. No pending task remains for a non-existent profile
-    none_claimed = repo.claim_next_pending("other_profile", "test-claimant")
-    assert none_claimed is None
+    with repo.hold_next_pending("other_profile", "test-claimant") as none_claimed:
+        assert none_claimed is None
 
     # 5. The claim already moved the row to processing
     task_updated = repo.get_task("task-123")
@@ -218,8 +219,20 @@ async def test_a_short_reply_keeps_the_numbered_output_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project_name", "saved_title", "title_unconfirmed"),
+    [
+        ("Client pitch deck", "Client pitch deck", False),
+        ("Client pitch deck", "Flow default", True),
+        (None, "gflow-cli Dec 05, 09:00 PM", False),
+        (None, "Flow default", True),
+    ],
+)
 async def test_an_agent_supplied_project_name_becomes_the_created_project_title(
     temp_db: DataStore,
+    project_name: str | None,
+    saved_title: str,
+    title_unconfirmed: bool,
 ) -> None:
     """#628: the daemon must read the key the MCP tool actually writes.
 
@@ -229,34 +242,47 @@ async def test_an_agent_supplied_project_name_becomes_the_created_project_title(
     ever written — so the name was dropped on every call and each fresh project was
     created as the hardcoded fallback instead.
     """
+    from gflow_cli.api.dto import ProjectInfo
+    from gflow_cli.worker import codec
+
     repo = QueueRepository(temp_db)
     task = repo.enqueue_task(
         task_id="task-project-name",
         profile_name="default",
         task_type="t2i",
-        payload={"prompt": "a lighthouse", "count": 2, "project_name": "Client pitch deck"},
+        payload={"prompt": "a lighthouse", "count": 2, "project_name": project_name},
     )
 
     worker = FlowWorker("default", str(temp_db.path))
     fake_client = FakeFlowApiClient()
-    fake_client.create_project.return_value = MagicMock(
-        project_id="project-abc", title="Client pitch deck"
+    fake_client.create_project.return_value = ProjectInfo(
+        "project-abc", saved_title, title_unconfirmed=title_unconfirmed
     )
     fake_client.generate_images_batch.return_value = [FakeGeneratedImage(media_name="media-1")]
 
     with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
         await worker.process_task(task)
 
-    fake_client.create_project.assert_awaited_once_with(title="Client pitch deck")
+    fake_client.create_project.assert_awaited_once_with(title=project_name)
+    assert fake_client.generate_images_batch.await_args.kwargs["project_id"] == "project-abc"
+    completed = repo.get_task(task.task_id)
+    assert completed is not None and completed.status == "completed"
+    warning_types = [w["type"] for w in codec.task_warnings(completed).get("warnings", [])]
+    assert ("project_title_unconfirmed" in warning_types) == title_unconfirmed
     worker.close()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("title_unconfirmed", [False, True])
 async def test_an_agent_supplied_project_name_titles_the_video_project_too(
-    temp_db: DataStore,
+    temp_db: DataStore, title_unconfirmed: bool
 ) -> None:
     """#864: the MCP video tool writes ``project_name`` exactly as the image tool does,
-    and ``gflow video t2v --project-name`` honours it — the video branch read nothing."""
+    and ``gflow video t2v --project-name`` honours it — the video branch read nothing.
+    #1784: a title Flow did not confirm is reported as a task warning."""
+    from gflow_cli.api.dto import ProjectInfo
+    from gflow_cli.worker import codec
+
     repo = QueueRepository(temp_db)
     task = repo.enqueue_task(
         task_id="task-t2v-project-name",
@@ -267,7 +293,9 @@ async def test_an_agent_supplied_project_name_titles_the_video_project_too(
 
     worker = FlowWorker("default", str(temp_db.path))
     fake_client = FakeFlowApiClient()
-    fake_client.create_project.return_value = MagicMock(project_id="project-v", title="Client reel")
+    fake_client.create_project.return_value = ProjectInfo(
+        "project-v", "Client reel", title_unconfirmed=title_unconfirmed
+    )
     fake_client.generate_video.return_value = _completed_video_result("media-v")
 
     with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
@@ -275,6 +303,11 @@ async def test_an_agent_supplied_project_name_titles_the_video_project_too(
 
     fake_client.create_project.assert_awaited_once_with(title="Client reel")
     assert fake_client.generate_video.await_args.kwargs["project_id"] == "project-v"
+    completed = repo.get_task(task.task_id)
+    assert completed is not None and completed.status == "completed"
+    warnings = codec.task_warnings(completed).get("warnings", [])
+    unconfirmed = [w for w in warnings if w["type"] == "project_title_unconfirmed"]
+    assert [w["project_id"] for w in unconfirmed] == (["project-v"] if title_unconfirmed else [])
     worker.close()
 
 
@@ -436,7 +469,9 @@ async def test_worker_applies_tool_specs_to_prompt(
     fake_client.create_project.return_value = MagicMock(project_id="p", title="T")
     fake_client.generate_image.return_value = FakeGeneratedImage(media_name="m")
 
-    def _fake_apply(text: str, specs: tuple[str, ...], *, category: str, quiet: bool):
+    def _fake_apply(
+        text: str, specs: tuple[str, ...], *, category: str, quiet: bool, warning_sink=None
+    ):
         return (f"EXPANDED::{text}", text, None)
 
     monkeypatch.setattr("gflow_cli._cli_helpers.apply_tool_option", _fake_apply)
@@ -466,7 +501,9 @@ async def test_worker_applies_tool_specs_to_video_prompt(
     fake_client = FakeFlowApiClient()
     fake_client.generate_video.return_value = _completed_video_result("media-vid-tool")
 
-    def _fake_apply(text: str, specs: tuple[str, ...], *, category: str, quiet: bool):
+    def _fake_apply(
+        text: str, specs: tuple[str, ...], *, category: str, quiet: bool, warning_sink=None
+    ):
         return (f"EXPANDED::{text}", text, None)
 
     monkeypatch.setattr("gflow_cli._cli_helpers.apply_tool_option", _fake_apply)
@@ -476,6 +513,58 @@ async def test_worker_applies_tool_specs_to_video_prompt(
 
     req = fake_client.generate_video.call_args.kwargs["req"]
     assert req.prompt == "EXPANDED::a dog"
+    worker.close()
+
+
+def _warning_apply(
+    text: str, specs: tuple[str, ...], *, category: str, quiet: bool, warning_sink=None
+):
+    if warning_sink is not None:
+        warning_sink.append(
+            {"type": "prompt_tool_fallback", "tool": "creative-director", "message": "m"}
+        )
+    return (text, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submit_first", [False, True])
+async def test_a_failed_video_task_still_reports_the_tool_fallback(
+    temp_db: DataStore, monkeypatch: pytest.MonkeyPatch, submit_first: bool
+) -> None:
+    """The warning is saved when the prompt tool falls back, so a task that fails before
+    the submit checkpoint — or right after it, which rewrites the document — keeps it."""
+    from gflow_cli.api.dto import GenerationCheckpoint
+    from gflow_cli.worker import codec
+
+    repo = QueueRepository(temp_db)
+    task = repo.enqueue_task(
+        task_id="task-warn",
+        profile_name="default",
+        task_type="t2v",
+        payload={"prompt": "a dog", "aspect": "16:9", "tool_specs": ["creative-director"]},
+    )
+    worker = FlowWorker("default", str(temp_db.path))
+    # The submit gate needs a claimed row.
+    task = claim_and_release_task(repo, task.task_id, "worker:test")
+    assert task is not None
+    fake_client = FakeFlowApiClient()
+
+    async def _fail(**kwargs: Any) -> None:
+        if submit_first:
+            kwargs["on_checkpoint"](GenerationCheckpoint(phase="submit_attempted"))
+        raise FlowApiError(429, "Rate limit exceeded", route="video.generate")
+
+    fake_client.generate_video.side_effect = _fail
+    monkeypatch.setattr("gflow_cli._cli_helpers.apply_tool_option", _warning_apply)
+
+    with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
+        await worker.process_task(task)
+
+    failed = repo.get_task("task-warn")
+    assert failed is not None
+    assert failed.status == "failed"
+    warnings = codec.task_warnings(failed)["warnings"]
+    assert [w["type"] for w in warnings] == ["prompt_tool_fallback"]
     worker.close()
 
 
@@ -1145,6 +1234,68 @@ async def test_a_mint_failure_reaches_an_mcp_caller_as_problem_details(
 
 
 @pytest.mark.asyncio
+async def test_an_output_file_outside_the_output_dir_is_refused_before_generating(
+    temp_db: DataStore, tmp_path: Path
+) -> None:
+    """#2036: the refusal has to come before the billed submit, not at relocation."""
+    repo = QueueRepository(temp_db)
+    task = repo.enqueue_task(
+        task_id="task-outside",
+        profile_name="default",
+        task_type="t2v",
+        payload={
+            "prompt": "p",
+            "aspect": "16:9",
+            "out_dir": str(tmp_path / "root"),
+            "output_file": str(tmp_path / "elsewhere" / "out.mp4"),
+        },
+    )
+    worker = FlowWorker("default", str(temp_db.path))
+    fake_client = FakeFlowApiClient()
+    with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
+        await worker.process_task(task)
+    updated = repo.get_task("task-outside")
+    assert updated is not None
+    assert updated.status == "failed"
+    assert updated.error is not None
+    assert "outside the configured output directory" in str(updated.error)
+    fake_client.generate_video.assert_not_called()
+    assert not (tmp_path / "elsewhere").exists()
+    failed = temp_db.conn.execute("SELECT mode FROM operations WHERE status='failed'").fetchall()
+    assert len(failed) == 1  # a refusal is in the history, as an edit's is
+    worker.close()
+
+
+async def test_a_multi_count_video_checks_the_path_it_writes(
+    temp_db: DataStore, tmp_path: Path
+) -> None:
+    """A queued video saves one clip to PATH itself, so PATH is what has to be checked."""
+    (tmp_path / "out.mp4").mkdir()
+    repo = QueueRepository(temp_db)
+    task = repo.enqueue_task(
+        task_id="task-count",
+        profile_name="default",
+        task_type="t2v",
+        payload={
+            "prompt": "p",
+            "aspect": "16:9",
+            "count": 2,
+            "out_dir": str(tmp_path),
+            "output_file": str(tmp_path / "out.mp4"),
+        },
+    )
+    worker = FlowWorker("default", str(temp_db.path))
+    fake_client = FakeFlowApiClient()
+    with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=fake_client):
+        await worker.process_task(task)
+    updated = repo.get_task("task-count")
+    assert updated is not None
+    assert updated.status == "failed"
+    fake_client.generate_video.assert_not_called()
+    worker.close()
+
+
+@pytest.mark.asyncio
 async def test_worker_relocates_output_file_across_filesystems(
     temp_db: DataStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1174,7 +1325,12 @@ async def test_worker_relocates_output_file_across_filesystems(
         task_id="task-exdev",
         profile_name="default",
         task_type="t2v",
-        payload={"prompt": "p", "aspect": "16:9", "output_file": str(out_file)},
+        payload={
+            "prompt": "p",
+            "aspect": "16:9",
+            "out_dir": str(tmp_path),
+            "output_file": str(out_file),
+        },
     )
     worker = FlowWorker("default", str(temp_db.path))
     fake_client = FakeFlowApiClient()
@@ -1237,7 +1393,7 @@ async def _run_t2i_aborted(temp_db: DataStore, task_id: str, *, after_submit: bo
 
     repo = QueueRepository(temp_db)
     repo.enqueue_task(task_id, "default", "t2i", {"prompt": "p", "aspect": "1:1", "count": 1})
-    task = repo.claim_task(task_id, "worker")
+    task = claim_and_release_task(repo, task_id, "worker")
     assert task is not None
     submitted: list[str] = []
 
@@ -1314,7 +1470,7 @@ async def _run_t2i_failing(
 
     repo = QueueRepository(temp_db)
     repo.enqueue_task(task_id, "default", "t2i", {"prompt": "p", "aspect": "1:1", "count": 1})
-    task = repo.claim_task(task_id, "worker")
+    task = claim_and_release_task(repo, task_id, "worker")
     assert task is not None
 
     async def generate(*, project_id: str, req: object, on_checkpoint):  # type: ignore[no-untyped-def]
@@ -1332,6 +1488,28 @@ async def _run_t2i_failing(
     row = repo.get_task(task_id)
     assert row is not None and row.error is not None
     return row
+
+
+@pytest.mark.asyncio
+async def test_redacted_mode_hashes_history_detail_while_keeping_queue_reply_readable(
+    temp_db: DataStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from gflow_cli.errors import ConfigurationError
+
+    monkeypatch.setenv("GFLOW_CLI_HISTORY_PROMPTS", "redacted")
+    reset_settings()
+    detail = "Unknown mention '@Brume'. Available assets: 雪の森, Ember Finch"
+    row = await _run_t2i_failing(
+        temp_db, "mentions", ConfigurationError(detail=detail), after_submit=False
+    )
+    assert row.error["detail"] == detail
+    assert row.error["exit_code"] == 11
+    operation = temp_db.conn.execute(
+        "SELECT error_detail FROM operations WHERE status='failed'"
+    ).fetchone()
+    assert operation["error_detail"] == "sha256:" + hashlib.sha256(detail.encode()).hexdigest()
 
 
 @pytest.mark.asyncio

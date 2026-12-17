@@ -28,6 +28,7 @@ from gflow_cli.data.models import (
     OperationStatus,
 )
 from gflow_cli.errors import DataIntegrityError
+from gflow_cli.services.image_ports import GEMINI_PROFILE
 
 
 class OperationsRepo(RepositoryBase):
@@ -109,11 +110,16 @@ class OperationsRepo(RepositoryBase):
         the ``operations(id)`` foreign key with ``PRAGMA foreign_keys = ON``.
         """
         cutoff = datetime.now(UTC) - older_than
+        # A partial Gemini API run keeps its row: it is what links the billed images to
+        # their prompt.
         rows = self._store.conn.execute(
             "SELECT id, started_at FROM operations"
             " WHERE status = 'failed'"
-            " AND (:profile IS NULL OR profile_name = :profile)",
-            {"profile": profile},
+            " AND (:profile IS NULL OR profile_name = :profile)"
+            " AND NOT (profile_name = :gemini AND EXISTS ("
+            "SELECT 1 FROM operation_assets oa"
+            " WHERE oa.operation_id = operations.id AND oa.role = 'output'))",
+            {"profile": profile, "gemini": GEMINI_PROFILE},
         ).fetchall()
         stale_ids = [
             str(r["id"])
@@ -167,6 +173,7 @@ class OperationsRepo(RepositoryBase):
         prompt_hash: str | None,
         prompt_redacted: bool,
         metadata_json: dict[str, object],
+        model: str | None = None,
     ) -> None:
         """Update status, prompt fields, and metadata_json in a single write."""
         with self._store.transaction(immediate=True):
@@ -175,7 +182,8 @@ class OperationsRepo(RepositoryBase):
                 UPDATE operations
                 SET status = ?, completed_at = ?,
                     prompt = ?, prompt_hash = ?, prompt_redacted = ?,
-                    metadata_json = ?
+                    metadata_json = ?,
+                    model = COALESCE(?, model)
                 WHERE id = ?
                 """,
                 (
@@ -185,6 +193,7 @@ class OperationsRepo(RepositoryBase):
                     prompt_hash,
                     int(bool(prompt_redacted)),
                     json.dumps(metadata_json, sort_keys=True),
+                    model,
                     operation_id,
                 ),
             )
@@ -193,8 +202,10 @@ class OperationsRepo(RepositoryBase):
         self,
         profile_name: str,
         flow_media_id: str,
-        mode: OperationKind,
+        mode: OperationKind | None,
     ) -> OperationRecord | None:
+        """The latest operation that output *flow_media_id*; any mode when ``mode`` is None."""
+        mode_value = mode.value if mode is not None else None
         row = self._store.conn.execute(
             """
             SELECT o.id, o.profile_name, o.flow_project_id, o.command, o.mode,
@@ -207,12 +218,18 @@ class OperationsRepo(RepositoryBase):
             JOIN assets a ON a.id = oa.asset_id
             WHERE o.profile_name = ?
               AND a.flow_media_id = ?
-              AND o.mode = ?
+              AND (? IS NULL OR o.mode = ?)
               AND oa.role = ?
             ORDER BY o.started_at DESC
             LIMIT 1
             """,
-            (profile_name, flow_media_id, mode.value, OperationAssetRole.OUTPUT.value),
+            (
+                profile_name,
+                flow_media_id,
+                mode_value,
+                mode_value,
+                OperationAssetRole.OUTPUT.value,
+            ),
         ).fetchone()
         if row is None:
             return None

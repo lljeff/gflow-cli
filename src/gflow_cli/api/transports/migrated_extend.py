@@ -36,11 +36,12 @@ from urllib.parse import urlsplit
 
 import structlog
 from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from gflow_cli.api._engine import engine_timeout_errors
 from gflow_cli.api._flow_workspace import validate_image_file, validate_video_file
 from gflow_cli.api.credit_cap import enforce_credit_cap
 from gflow_cli.api.dto import GenerationCheckpoint
+from gflow_cli.api.submit_policy import overruled_by_stray_submit
 from gflow_cli.api.transports._common import raise_if_known_landing
 from gflow_cli.api.transports._mc_common import (
     _CARET_TO_END_JS,  # pyright: ignore[reportPrivateUsage]
@@ -49,8 +50,10 @@ from gflow_cli.api.transports._mc_common import (
     _at,  # pyright: ignore[reportPrivateUsage]
     _frames,  # pyright: ignore[reportPrivateUsage]
     batch_rpcids,
+    guard_promo,
     url_rpcids,
 )
+from gflow_cli.api.transports._mc_page_guards import insert_prompt_text
 from gflow_cli.api.transports._mc_settings_pane import (
     CREDIT_QUOTE_LABEL,
     DURATION_SLIDER,
@@ -61,15 +64,16 @@ from gflow_cli.api.transports._mc_settings_pane import (
     slider_scale,
 )
 from gflow_cli.api.transports._mc_upload_video import upload_video
-from gflow_cli.api.transports.batchexecute import find_record, parse_frames
+from gflow_cli.api.transports.batchexecute import current_workflow, find_record, parse_frames
 from gflow_cli.api.transports.migrated_composer import (
     LISTING_RPC,
     MIGRATED_PROJECT_URL,
     MigratedComposer,
     _raise_if_out_of_credits,  # pyright: ignore[reportPrivateUsage]
+    attach_submit_evidence,
     request_body,
 )
-from gflow_cli.api.transports.migrated_recover import MIGRATED_CLIP_URL
+from gflow_cli.api.transports.migrated_recover import MIGRATED_CLIP_URL, NAMED_VERSION_WAIT_S
 from gflow_cli.api.transports.migrated_upscale import is_menu_item_disabled
 from gflow_cli.api.video_extend import (
     EXTEND_MAX_DURATION,
@@ -221,16 +225,6 @@ def require_migrated_host(route: str, *, feature: str = "video extend") -> None:
 # --- media -> workflow + kind --------------------------------------------------
 
 
-def _current_workflow(payload: Any, media_id: str) -> str | None:
-    """The workflow the media's own entry (payload slot 1) names as current (slot 3, item 4)."""
-    entries = _at(payload, 1)
-    for entry in cast("list[Any]", entries) if isinstance(entries, list) else []:
-        current = _at(entry, 3, 4)
-        if _at(entry, 0) == media_id and isinstance(current, str):
-            return current
-    return None
-
-
 def _is_positive_duration_tuple(value: Any) -> bool:
     """True for a protobuf-style video duration list ``[seconds]`` or ``[seconds, nanos]``."""
     if not isinstance(value, list):
@@ -286,7 +280,7 @@ def source_record(payload: Any, media_id: str) -> SourceClip | None:
     rec = find_record(payload, (2, media_id))
     if rec is None:
         return None
-    current = _current_workflow(payload, media_id)
+    current = current_workflow(payload, media_id)
     head = find_record(payload, (0, current)) if current else None
     if head is not None and head[2] == media_id:
         rec = head
@@ -554,7 +548,7 @@ async def _anchor(page: Page, selector: str, *, named: str) -> Any:
     locator = page.locator(selector).first
     try:
         await locator.wait_for(state="visible", timeout=int(ANCHOR_TIMEOUT_S * 1000))
-    except PlaywrightTimeoutError as exc:
+    except engine_timeout_errors() as exc:
         await raise_if_known_landing(page, requested="the clip editor", at="migrated_extend")
         raise UiSelectorDriftError(
             detail=(
@@ -633,6 +627,9 @@ async def _source_clip(page: Page, *, project_id: str, media_id: str) -> SourceC
         if clip is not None and not found.done():
             found.set_result(clip)
 
+    # The clip editor is entered directly, not through the editor gate, so the
+    # bonus-credit promo that opens after load needs its own guard here (#1641).
+    await guard_promo(page)
     page.on("response", on_response)
     try:
         await page.goto(
@@ -920,7 +917,13 @@ async def _prepare_extend_prompt(
     if ref_names:
         await page.locator(EXTEND_PROMPT).first.click(timeout=5000)
         await page.evaluate(_CARET_TO_END_JS, EXTEND_PROMPT)
-    await page.keyboard.insert_text(prompt)
+    await insert_prompt_text(
+        page,
+        prompt,
+        selector=EXTEND_PROMPT,
+        chip_selectors=EXTEND_MENTION_CHIP,
+        caret_to_end_js=_CARET_TO_END_JS,
+    )
 
 
 # --- input validation & upload preparation -----------------------------------
@@ -1127,6 +1130,7 @@ def _started_handler(
     *,
     workflow_id: str,
     facts: dict[str, str | None],
+    started_ids: list[str],
     on_started: ExtendStartedCallback | None,
     on_checkpoint: GenerationCheckpointObserver | None = None,
 ) -> Callable[[VideoStarted], None]:
@@ -1141,6 +1145,7 @@ def _started_handler(
                 ),
                 route=f"batchexecute:{EXTEND_SUBMIT_RPC}",
             )
+        started_ids.append(info.media_id)  # before any callback: it may bill (#1761)
         if not facts:
             log.warning("migrated_extend.no_submit_facts", workflow_id=info.workflow_id)
         if on_checkpoint is not None:
@@ -1246,67 +1251,86 @@ async def run_extend(  # noqa: PLR0913
     Inputs are validated by the caller (:func:`validate_extend_inputs`).
     """
     composer = MigratedComposer()
-    async with holding_early_submits(page, rpcs=frozenset({EXTEND_SUBMIT_RPC}), noun="extend"):
-        # #1320: the submit inside submit_and_observe is the first send; watch for strays.
-        with (
-            SubmitWatch(page, rpcs=_EXTEND_SUBMIT_WATCH_RPCS) as watch,
-            nothing_submitted(sent=watch.seen),
-        ):
-            resolved_media_id, workflow_id, expected_ref_ids, quoted = await _prepare_clip_extend(
-                composer,
-                page,
-                project_id=project_id,
-                media_id=media_id,
-                source_video=source_video,
-                prompt=prompt,
-                duration=duration,
-                reference_images=reference_images,
-                max_credits=max_credits,
-            )
+    # #1320: the submit inside submit_and_observe is the first send; watch for strays, from
+    # before the hold until the click (before_click closes it).
+    with SubmitWatch(page, rpcs=_EXTEND_SUBMIT_WATCH_RPCS) as watch:
+        held = frozenset({EXTEND_SUBMIT_RPC})
+        async with holding_early_submits(page, rpcs=held, noun="extend"):
+            with nothing_submitted(sent=watch.seen):
+                (
+                    resolved_media_id,
+                    workflow_id,
+                    expected_ref_ids,
+                    quoted,
+                ) = await _prepare_clip_extend(
+                    composer,
+                    page,
+                    project_id=project_id,
+                    media_id=media_id,
+                    source_video=source_video,
+                    prompt=prompt,
+                    duration=duration,
+                    reference_images=reference_images,
+                    max_credits=max_credits,
+                )
 
-    facts: dict[str, str | None] = {}
+        facts: dict[str, str | None] = {}
 
-    expect = ExtendExpectation(
-        media_id=resolved_media_id,
-        workflow_id=workflow_id,
-        aspect=aspect,
-        duration=duration,
-        reference_ids=expected_ref_ids,
-    )
-
-    def check(rpcid: str, body: str) -> GFlowError | None:
-        return batch_request_problem([rpcid], body, expect)
-
-    guard = _route_guard(expect, facts=facts)
-    started = _started_handler(
-        workflow_id=workflow_id,
-        facts=facts,
-        on_started=on_started,
-        on_checkpoint=on_checkpoint,
-    )
-
-    if on_checkpoint is not None:
-        # Everything before this point is pre-submit (charged "no"); only the click is next.
-        on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
-    await page.route(_is_batchexecute, guard)
-    try:
-        record = await composer.submit_and_observe(
-            page,
-            poll_timeout_s=poll_timeout_s,
-            on_started=started,
-            project_id=project_id,
-            submit_rpcs=(EXTEND_SUBMIT_RPC,),
-            submit_selector=EXTEND_SUBMIT,
-            request_check=check,
+        expect = ExtendExpectation(
+            media_id=resolved_media_id,
+            workflow_id=workflow_id,
+            aspect=aspect,
+            duration=duration,
+            reference_ids=expected_ref_ids,
         )
-    finally:
+
+        def check(rpcid: str, body: str) -> GFlowError | None:
+            return batch_request_problem([rpcid], body, expect)
+
+        guard = _route_guard(expect, facts=facts)
+        started_ids: list[str] = []
+        started = _started_handler(
+            workflow_id=workflow_id,
+            facts=facts,
+            on_started=on_started,
+            on_checkpoint=on_checkpoint,
+            started_ids=started_ids,
+        )
+
+        if on_checkpoint is not None:
+            # Everything before this point is pre-submit (charged "no"); only the click is next.
+            on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
+        await page.route(_is_batchexecute, guard)
         try:
-            await page.unroute(_is_batchexecute, guard)
-        except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
-            log.debug("migrated_extend.unroute_failed", error=type(exc).__name__)
-    url = str(page.url)
-    scene_id = url.split("/scene/", 1)[1].split("?")[0] if "/scene/" in url else None
-    video = await MigratedComposer.clip_bytes(page, record) if record.is_done else None
+            try:
+                # Only an extend submit was held above; another stray still overrules a `no`.
+                with overruled_by_stray_submit(watch.seen):
+                    record = await composer.submit_and_observe(
+                        page,
+                        poll_timeout_s=poll_timeout_s,
+                        on_started=started,
+                        project_id=project_id,
+                        submit_rpcs=(EXTEND_SUBMIT_RPC,),
+                        submit_selector=EXTEND_SUBMIT,
+                        request_check=check,
+                        before_click=watch.close,
+                    )
+            finally:
+                try:
+                    await page.unroute(_is_batchexecute, guard)
+                except Exception as exc:  # noqa: BLE001 - must not mask the real outcome
+                    log.debug("migrated_extend.unroute_failed", error=type(exc).__name__)
+            url = str(page.url)
+            scene_id = url.split("/scene/", 1)[1].split("?")[0] if "/scene/" in url else None
+            # Flow can list the extension's version a minute after its reply (#1769).
+            video = (
+                await MigratedComposer.clip_bytes(page, record, wait_s=NAMED_VERSION_WAIT_S)
+                if record.is_done
+                else None
+            )
+        except Exception as exc:
+            attach_submit_evidence(exc, quoted_credits=quoted, started_ids=started_ids)
+            raise
     return ExtendOutcome(
         record=record,
         video=video,

@@ -48,10 +48,12 @@ class _Page:
         self._handlers: list[Any] = []
 
     def on(self, event: str, handler: Any) -> None:
-        self._handlers.append(handler)
+        if event == "response":  # rpc_reply also watches requests (#1867); none are sent here
+            self._handlers.append(handler)
 
     def remove_listener(self, event: str, handler: Any) -> None:
-        self._handlers.remove(handler)
+        if event == "response":
+            self._handlers.remove(handler)
 
     async def goto(self, url: str, **_: Any) -> None:
         self.gotos.append(url)
@@ -65,7 +67,46 @@ def test_balance_is_index_zero_of_the_nzlxg_reply() -> None:
     assert CreditsInfo.from_nzlxg(_REPLY) == CreditsInfo(credits=37)
 
 
-@pytest.mark.parametrize("payload", [None, [], {"credits": 5}, [True], ["5"], [-1]])
+# #1632, measured live 2026-11-30: at a zero balance JSPB omits both default-zero balance
+# fields, so [0] and [5] arrive as null while the rest of the frame keeps its shape.
+_ZERO_REPLY = [None, 1, 2, 2, None, None, [1797690472, 788000000]]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _ZERO_REPLY,
+        # JSPB also drops [1] when it is 0, so a zero-balance frame may omit it too.
+        [None, None, 2, 2, None, None, [1797690472, 788000000]],
+    ],
+)
+def test_a_zero_balance_reply_reads_as_zero_credits(payload: object) -> None:
+    assert CreditsInfo.from_nzlxg(payload) == CreditsInfo(credits=0)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        {"credits": 5},
+        [True],
+        ["5"],
+        [-1],
+        [None],
+        [None, "x", 2, 2, None, None, [1, 0]],
+        [None, True, 2, 2, None, None, [1, 0]],
+        [None, 1, 2, 2, None, 5, [1, 0]],
+        [None, 1, 2, 2, None, None, "x"],
+        [None, 1, 2, 2, None, None],
+        [True, 1, 2, 2, None, None, [1, 0]],
+        [None, 1, "x", 2, None, None, [1, 0]],
+        [None, 1, 2, None, None, None, [1, 0]],
+        [None, 1, True, 2, None, None, [1, 0]],
+        [None, 1, 2, False, None, None, [1, 0]],
+        [None, None, None, None, None, None, [1, 0]],
+    ],
+)
 def test_a_reply_without_a_non_negative_balance_is_rejected(payload: object) -> None:
     with pytest.raises(ValueError, match="nzlxg"):
         CreditsInfo.from_nzlxg(payload)
@@ -97,11 +138,20 @@ async def test_a_signed_out_landing_is_named_as_such() -> None:
         await mc.read_credits(page, timeout_s=0.1)  # type: ignore[arg-type]
 
 
+async def test_the_browser_read_of_a_zero_balance_is_zero_credits() -> None:
+    page = _Page(replies=[_Response(mc.CREDITS_RPC, _ZERO_REPLY)])
+
+    assert await mc.read_credits(page, timeout_s=1) == CreditsInfo(credits=0)  # type: ignore[arg-type]
+
+
 async def test_a_malformed_reply_is_a_wire_format_error() -> None:
     page = _Page(replies=[_Response(mc.CREDITS_RPC, ["x"])])
 
-    with pytest.raises(WireFormatError, match="nzlxg"):
+    with pytest.raises(WireFormatError, match="nzlxg") as caught:
         await mc.read_credits(page, timeout_s=1)  # type: ignore[arg-type]
+
+    assert caught.value.charged == "no"  # a balance read spends nothing
+    assert caught.value.resolved_next_action() == "none"
 
 
 async def test_client_get_credits_reads_nzlxg_on_a_pooled_page(
@@ -149,6 +199,10 @@ async def test_an_nzlxg_refusal_raises_at_once_and_is_not_called_a_missing_fetch
         await mc.read_credits(page, timeout_s=5)  # type: ignore[arg-type]
 
     assert "prompt" not in caught.value.remediation_hint  # not the generation-payload default
+    assert caught.value.charged == "no"  # a balance read spends nothing
+    # The hint says "Retry once", so the structured field must say retry too.
+    assert caught.value.resolved_next_action() == "retry"
+    assert caught.value.to_problem_details()["next_action"] == "retry"
 
 
 async def test_an_about_landing_from_credits_names_googles_reverification() -> None:
@@ -164,6 +218,9 @@ async def test_an_about_landing_from_credits_names_googles_reverification() -> N
     assert "gflow auth login --browser chrome --profile" in hint
     assert "Confirm it's you" in hint
     assert "--user-data-dir" in hint
+    assert "gflow auth open --profile" in hint
+    assert "--password-store=basic" in hint
+    assert "--use-mock-keychain" in hint
     assert "project" not in hint
     assert "project" not in caught.value.detail
     assert caught.value.retryable is False

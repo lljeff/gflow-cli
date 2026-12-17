@@ -319,6 +319,26 @@ async def test_client_with_string_transport_owns_lifecycle(
     assert fake.teardown_called == 1
 
 
+@pytest.mark.parametrize(
+    "dirname",
+    ["profile_gemini.api", "profile_Gemini.API. ", "profile_gemini.api/sub"],
+)
+@pytest.mark.asyncio
+async def test_client_refuses_the_reserved_gemini_profile_dir(
+    dirname: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No caller may open (and so create) the profile Gemini API history is kept under."""
+    monkeypatch.setenv("GFLOW_CLI_HOME", str(tmp_path))
+    _patch_playwright(monkeypatch)
+    monkeypatch.setattr(FlowApiClient, "_preread_flow_session_cookies", AsyncMock())
+
+    with pytest.raises(ConfigurationError):
+        async with FlowApiClient(profile_dir=tmp_path / dirname, transport=_FakeTransport()):
+            pass
+
+    assert not list(tmp_path.glob("profile_*"))
+
+
 # ---------------------------------------------------------------------------
 # Profile-lease ownership tests (Task D3)
 # ---------------------------------------------------------------------------
@@ -856,6 +876,43 @@ async def test_get_agent_info_absent_brief_is_empty(tmp_path: Path) -> None:
 
     assert brief.enabled is False
     assert brief.cards == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flow_host", ["auto", "labs.google"])
+async def test_agent_info_methods_refuse_migrated_host_before_io(
+    tmp_path: Path, flow_host: str
+) -> None:
+    """#1812: served flow.google.com exits 36 (charged='no', next_action='none') before I/O."""
+    from types import SimpleNamespace
+
+    from gflow_cli.config import Settings
+    from gflow_cli.errors import FlowHostMigratedError
+
+    c = FlowApiClient(
+        profile_dir=tmp_path / "prof", settings=Settings(home=tmp_path, flow_host=flow_host)
+    )
+    c._page = SimpleNamespace(url="https://flow.google.com/project/proj-1")  # type: ignore[assignment]
+    c._get_json = AsyncMock()  # type: ignore[method-assign]
+    c._patch_json = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(FlowHostMigratedError) as exc_get:
+        await c.get_agent_info("proj-1")
+    assert exc_get.value.charged == "no"
+    assert exc_get.value.resolved_next_action() == "none"
+    c._get_json.assert_not_awaited()  # type: ignore[attr-defined]
+
+    with pytest.raises(FlowHostMigratedError) as exc_patch:
+        await c.patch_agent_info("proj-1", enabled=True)
+    assert exc_patch.value.charged == "no"
+    assert exc_patch.value.resolved_next_action() == "none"
+    c._patch_json.assert_not_awaited()  # type: ignore[attr-defined]
+    # Measured: the agentInfo write needs a labs.google session token, which an account
+    # served flow.google.com does not have (exit 3 on develop, 2026-12-07).
+    detail = exc_patch.value.detail
+    assert "cannot drive instruction cards on an account served flow.google.com yet" in detail
+    assert "labs.google session" in detail
+    assert "only through" not in detail
 
 
 # ---------------------------------------------------------------------------

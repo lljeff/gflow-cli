@@ -75,6 +75,20 @@ the hands and bowl against the soft bokeh of the workshop behind"
 
 Bad: "close up"
 
+### Component 4b — Camera (REQUIRED for video prompts)
+When the Target medium line says video (without that line: when the prompt is for a video clip
+or shot), the camera is a separate contract and MUST be stated in the prose: the camera position (where the camera
+stands or flies: sea level, from the rigging, over the shoulder, aerial), the angle, the
+framing, the lens, the camera movement with its speed and direction (or explicitly "locked
+off" when it does not move), and what it focuses on. NEVER leave the camera position or the
+camera movement unstated. Keep Composition for the arrangement inside the frame. Use a single
+camera movement per short clip.
+
+Good: "The camera hangs at sea level behind the bow, a 24mm lens tilted slightly upward, and
+pushes in slowly toward the sailor at a walking pace while focus holds on his clenched jaw"
+
+Bad: "dynamic camera"
+
 ### Component 5 — Style (includes lighting)
 The visual register, aesthetic, medium, and lighting combined. Reference real cameras, film
 stock, photographers, publications, or art movements. Lighting lives here as a sub-element,
@@ -176,6 +190,37 @@ vocabulary = """Geometry: fractals, voronoi tessellation, spirals, fibonacci seq
 Textures: marble veining, fluid dynamics, smoke wisps, ink diffusion, watercolor bleed.
 Color palettes: analogous harmony, complementary clash, monochromatic gradient, neon-on-black.
 Styles: generative art, data visualization art, glitch aesthetic, procedural, macro photography of materials."""
+
+[[config.domains]]
+name = "poster"
+category = "image"
+vocabulary = """Layout: strong focal hierarchy, intentional negative space for headline and subhead, asymmetric editorial grid or centered hero lockup.
+Typography: quote exact rendered text verbatim, name weight and style (condensed grotesque display, high-contrast serif, brushed hand-lettering).
+Formats: commercial campaign poster, magazine cover with masthead and cover lines, YouTube/social thumbnail with expressive subject and readable 2-4 word hook.
+Finish: subtle paper grain, spot UV contrast, bold two-tone or duotone color blocking."""
+
+[[config.domains]]
+name = "diorama"
+category = "image"
+vocabulary = """Perspective: 45-degree isometric cutaway, tilt-shift miniature macro, floating island slice, exploded architectural cross-section.
+Materials: matte vinyl blind-box finish, painted resin, brushed aluminum, warm miniature practical LEDs, felt and balsa textures.
+Lighting: soft overhead studio box with warm interior practicals, gentle ambient occlusion in corners, shallow miniature depth of field.
+Scale cues: tiny figures, streetlamps, storefront signage in quotes, layered cross-section soil or foundation base."""
+
+[[config.domains]]
+name = "character-sheet"
+category = "image"
+vocabulary = """Required output: always describe one character reference sheet, never a single scene or action shot. Layout: multi-panel turnaround (front, three-quarter, side profile, back) or 2x2 / 3x3 expression and pose grid with generous margins.
+Consistency: lock exact facial features, hair silhouette, outfit seams, color palette, and signature prop across every panel.
+Background: flat neutral studio gray or solid matte backdrop with zero overlapping elements so panels stay cleanly separated.
+Labels: optional minimal quoted callout tags only when requested, otherwise zero text."""
+
+[[config.domains]]
+name = "mockup"
+category = "image"
+vocabulary = """Context: clean desk flat-lay, angled smartphone or laptop screen replacement, packaged product hero on studio sweep, storefront signage.
+Screen/UI: sharp legible interface elements, exact quoted copy and button labels, consistent 8px grid alignment, crisp anti-aliased typography.
+Integration: natural perspective warp matching device bezel, realistic glass specular reflection, soft contact shadow on surface."""
 
 # --- Video domain vocabulary libraries ---
 

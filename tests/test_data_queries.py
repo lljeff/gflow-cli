@@ -356,6 +356,19 @@ def test_list_images_carries_prompt_aspect_model_local_path(seeded: Path) -> Non
     assert r.copy_count == 1  # seeded catalog has one local_file per asset
 
 
+@pytest.mark.parametrize("all_copies", [False, True])
+def test_list_images_takes_the_model_from_the_operation(seeded: Path, all_copies: bool) -> None:
+    # flow.google.com's reply names no model (#789), so the asset row holds NULL (#2000).
+    with sqlite3.connect(seeded) as conn:
+        conn.execute("UPDATE assets SET model = NULL WHERE kind = 'image'")
+    conn.close()
+
+    rows = list_images(db_path=seeded, profile="alice", limit=10, offset=0, all_copies=all_copies)
+
+    assert rows
+    assert all(r.model for r in rows)
+
+
 def test_list_images_pagination(seeded: Path) -> None:
     page1 = list_images(db_path=seeded, profile=None, limit=4, offset=0)
     page2 = list_images(db_path=seeded, profile=None, limit=4, offset=4)
@@ -813,9 +826,15 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
 
     repo.upsert_profile(name="alice", profile_dir=Path("/home/alice"))
     now = datetime.now(UTC)
-    cur_month = now.strftime("%Y-%m")
+    # On day 1 or 2 of a month, subtracting 1 or 2 days crosses into the previous month.
+    anchor = (
+        now
+        if now.day >= 3
+        else now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    )
+    expected_month = anchor.strftime("%Y-%m")
 
-    # Op 1: image t2i, imagen-3.0, succeeded, now
+    # Op 1: image t2i, imagen-3.0, succeeded, anchor
     repo.insert_operation(
         OperationRecord(
             id=str(uuid.uuid4()),
@@ -833,7 +852,7 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
             aspect_ratio="16:9",
             error_type=None,
             error_detail=None,
-            started_at=now.isoformat(),
+            started_at=anchor.isoformat(),
         )
     )
     # Op 2: same command, model, status, month
@@ -854,7 +873,7 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
             aspect_ratio="16:9",
             error_type=None,
             error_detail=None,
-            started_at=(now - timedelta(days=1)).isoformat(),
+            started_at=(anchor - timedelta(days=1)).isoformat(),
         )
     )
     # Op 3: video t2v, veo-2.0, failed
@@ -875,7 +894,7 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
             aspect_ratio="16:9",
             error_type="waf-rejection",
             error_detail=None,
-            started_at=(now - timedelta(days=2)).isoformat(),
+            started_at=(anchor - timedelta(days=2)).isoformat(),
         )
     )
     # Op 4: out of window (20 weeks ago)
@@ -906,8 +925,8 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
 
     # Verify grouping
     row_map = {(r.command, r.model, r.status, r.month): r.n for r in rows}
-    assert row_map[("image t2i", "imagen-3.0-generate-002", "succeeded", cur_month)] == 2
-    assert row_map[("video t2v", "veo-2.0", "failed", cur_month)] == 1
+    assert row_map[("image t2i", "imagen-3.0-generate-002", "succeeded", expected_month)] == 2
+    assert row_map[("video t2v", "veo-2.0", "failed", expected_month)] == 1
 
 
 def test_usage_stats_never_selects_prompt_columns(tmp_path: Path) -> None:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,13 +22,19 @@ from gflow_cli._cli_helpers import (
     _resolve_profile,
     _validate_project_id,
     apply_tool_option,
+    attach_result_warnings,
     browser_visibility_option,
     default_project,
+    ensure_project,
     no_max_credits_option,
     out_file_option,
     output_format_option,
+    prompt_not_image,
+    refuse_image_prompts,
+    reported_on_failure,
     resolve_max_credits,
     run_with_handlers,
+    same_frame,
     set_interrupt_context,
     slugify_project_name,
     spends_credits,
@@ -49,6 +56,7 @@ from gflow_cli.api.video import (
     I2V_DEFAULT_MODEL,
     VideoModel,
     is_media_uuid,
+    is_video_file,
     reference_cap_for,
     validate_duration_for_model,
 )
@@ -91,6 +99,7 @@ from gflow_cli.paths import (
     chain_clip_relocator,
     extend_output_path,
 )
+from gflow_cli.services.provider_media import refuse_provider_media
 from gflow_cli.services.video_assembly import (
     assemble_videos,
     assembly_result_payload,
@@ -191,7 +200,7 @@ def _shared_gen_tail_options(f: Any) -> Any:
             click.option("--profile", default=None, help="Profile name (overrides default)."),
             _max_credits_option,
             no_max_credits_option,
-            tool_option,
+            tool_option("video"),
             _project_option,
             _project_name_option,
             click.option(
@@ -322,15 +331,14 @@ async def _generate_and_report(
         console.print("[dim]Generating video — this takes ~2 minutes…[/dim]")
     recorder = OperationRecorder.open(settings)
     started_media_ids: list[str] = []
+    title_warnings: list[dict[str, str]] = []  # #1804
     try:
         visibility = await video_client_visibility(settings, profile_dir, request=request)
         async with FlowApiClient(
             profile_dir=profile_dir, out_dir=out_dir, visibility=visibility
         ) as client:
-            if project_id is None and project_name is not None:
-                p_info = await client.create_project(title=project_name)
-                project_id = p_info.project_id
-
+            if project_name is not None:
+                project_id, title_warnings = await ensure_project(client, project_id, project_name)
             # Resolve @-mentions and expand --tool specs (shared helper).
             from gflow_cli.services.mentions import resolve_and_apply
 
@@ -359,12 +367,8 @@ async def _generate_and_report(
                         local_path=None,
                     )
 
-            # #546 rename self-healing: on an i2v frame picker miss the
-            # transport re-fetches the project listing for the CURRENT name.
-            # Shared bridge with the image path; None when there is no project
-            # id (t2v scratch projects) — today's behavior then holds. The
-            # kwarg is passed only when a resolver exists, so duck-typed
-            # client fakes keep their pre-#546 signatures.
+            # #546: refresh project names after a picker miss; omit the kwarg
+            # without a resolver to preserve compatibility with client fakes.
             from gflow_cli.cli_image import wire_refresh_resolver
 
             name_resolver = wire_refresh_resolver(
@@ -395,6 +399,7 @@ async def _generate_and_report(
             cloud_info_fn=cloud_info_from_path,
         )
     except Exception as exc:
+        attach_result_warnings(exc, title_warnings)  # #1804/#1820: whatever step failed
         # #341: persist the failure before re-raising — the STARTED row (if
         # on_started fired) is updated to FAILED, else a fresh row is inserted.
         record_failed_operation_safe(
@@ -419,6 +424,7 @@ async def _generate_and_report(
         output_format=output_format,
         is_json=is_json,
         console=console,
+        warnings=title_warnings,
     )
 
 
@@ -571,16 +577,6 @@ async def _run_i2v(
         VideoModel,
     )
 
-    # Resolve the model with i2v-specific defaulting, BEFORE any paid call.
-    # No model/frame combination is rejected here any more: every current model
-    # carries both start-only and start+end i2v. omni-flash's start frame was
-    # wire-verified 2026-08-03 and its END frame on 2026-09-02 (#626) — two
-    # accounts, route-aborted at zero credits, both firing
-    # ``batchAsyncGenerateVideoStartAndEndImage`` with a non-null ``endImage``.
-    # A partial regression (Flow silently dropping the end frame back to the
-    # StartImage route) is caught post-submit by the transport's route
-    # backstop, which fails the run rather than bill for a clip that ignored
-    # the frame.
     resolved_model = VideoModel.from_cli(params.model)
     if resolved_model is None:
         resolved_model = I2V_DEFAULT_MODEL
@@ -1248,7 +1244,7 @@ def assemble(
     ),
 )
 @browser_visibility_option()
-@click.argument("prompt")
+@click.argument("prompt", callback=refuse_image_prompts)
 @click.option(
     "--aspect",
     default="9:16",
@@ -1362,24 +1358,21 @@ def _resolve_i2v_args(
     prompt: str | None,
     initial_frame: str | None,
 ) -> tuple[str, str]:
-    """Resolve the (frame, prompt) pair from i2v's positional/flag arguments.
-
-    Click fills positional arguments left-to-right (greedy). When --initial-frame
-    is used without a positional IMAGE, the sole remaining positional (the PROMPT
-    text) lands in the ``image`` slot and ``prompt`` is None. This helper detects
-    the swap and returns ``(resolved_frame, resolved_prompt)``; the frame value is
-    validated (existing file OR media UUID, #287) by :func:`_classify_frame`.
-    """
+    """Resolve i2v's (frame, prompt); with --initial-frame alone, ``image`` is the PROMPT."""
     if initial_frame is not None and prompt is None and image is not None:
-        return initial_frame, image
+        return initial_frame, prompt_not_image(image)
 
     if prompt is not None:
+        if initial_frame and image and not same_frame(image, initial_frame):
+            click.echo(
+                f"Warning: ignoring {image}; using --initial-frame {initial_frame}.", err=True
+            )
         resolved_image = initial_frame if initial_frame is not None else image
         if resolved_image is None:
             raise click.UsageError(
                 "Provide an initial frame via --initial-frame or as the first positional argument."
             )
-        return resolved_image, prompt
+        return resolved_image, prompt_not_image(prompt)
 
     raise click.UsageError(
         "Missing arguments. Provide PROMPT and an initial frame"
@@ -1553,6 +1546,16 @@ def i2v(  # NOSONAR
     start_path, start_ref_id = _classify_frame(resolved_image, "'IMAGE' / '--initial-frame'")
     end_path, end_ref_id = _classify_frame(end_frame, end_hint)
 
+    is_json = as_json or output_format == OutputFormat.JSON.value
+
+    frame_ids = tuple(filter(None, (start_ref_id, end_ref_id)))
+    run_with_handlers(
+        lambda: asyncio.to_thread(refuse_provider_media, frame_ids, route="video.i2v"),
+        cli_command="video i2v",
+        as_json=is_json,
+        output_format=output_format,
+    )
+
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
     display_names, local_files, project_ids = _media_picker_metadata(
@@ -1561,7 +1564,6 @@ def i2v(  # NOSONAR
     start_local = local_files.get(start_ref_id or "")
     end_local = local_files.get(end_ref_id or "")
     provider_dir = _make_provider_dir(profile_name)
-    is_json = as_json or output_format == OutputFormat.JSON.value
     quiet_output = is_json or output_format == OutputFormat.ID.value
     prompt_to_send, original_prompt, applied_tool = apply_tool_option(
         resolved_prompt, tool_specs, category="video", quiet=quiet_output
@@ -1625,20 +1627,21 @@ def i2v(  # NOSONAR
         "Examples:\n"
         '  gflow video r2v "knight walks forward" --ref armor.png --model omni-1.2\n'
         '  gflow video r2v "they meet" --ref a.png --ref b.png --model veo-lite\n\n'
-        "Tag a saved character by name inline with @Name (--ref stays for one-off "
-        "ingredient images). See docs/REFERENCE_STRATEGIES.md."
+        "Needs --ref or --reference-entity (a saved character is a reference on its own); "
+        "tag one by name inline with @Name. A video clip is not a --ref: run "
+        '`gflow video edit <clip> "<prompt>" --ref <image>` (#1540). See '
+        "docs/REFERENCE_STRATEGIES.md."
     ),
 )
 @browser_visibility_option()
-@click.argument("prompt")
+@click.argument("prompt", callback=refuse_image_prompts)
 @click.option(
     "--ref",
     "refs",
     multiple=True,
-    required=True,
     type=click.Path(exists=True, dir_okay=False, path_type=str),
     help=(
-        "Reference image (repeat per ref). Per-model cap enforced by --model: "
+        "Reference image (repeat per ref). Per-model cap on images + characters: "
         "omni-flash/omni-1.2-flash=7, veo-lite/veo-fast/veo-lite-lp=3, veo-quality rejects R2V."
     ),
 )
@@ -1685,7 +1688,7 @@ def i2v(  # NOSONAR
     help="How many videos to generate (1-4).",
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
-@tool_option
+@tool_option("video")
 @_project_option
 @_project_name_option
 @_reference_entity_option
@@ -1721,28 +1724,26 @@ def r2v(
     as_json: bool,
     output_format: str = "table",
 ) -> None:
-    """Generate a video from reference images (--ref) + PROMPT."""
-    # Reject over-cap ref counts (and the unsupported model+R2V combo) at the
-    # CLI boundary with a clear message (exit 2) rather than letting the domain
-    # ValueError surface as a generic error. GenerateVideoRequest.__post_init__
-    # enforces the same caps as an invariant. Mirrors the i2i pattern.
-    # r2v carries --duration too, so it needs the same CLI-edge guard t2v/i2v
-    # get; without it the DTO's ValueError surfaces as "Unexpected error." exit 1
-    # and the explanation is lost (refs #451/#288).
+    """Generate a video from reference images (--ref) and/or characters + PROMPT."""
+    if not refs and not reference_entities:  # the MCP twin's rule (#1213)
+        msg = "r2v needs at least one --ref IMAGE or --reference-entity ID."
+        raise click.UsageError(msg)
+    if any(is_video_file(r) for r in refs):  # a clip plus images is `video edit` (#1540)
+        msg = 'a video clip is not a --ref; run gflow video edit <clip> "<prompt>" --ref <image>'
+        raise click.UsageError(msg)
+    # Refuse over-cap refs, R2V-less models and bad durations here (exit 2); the DTO's
+    # ValueError would surface as "Unexpected error." exit 1 (refs #451/#288).
     _reject_duration_without_control(model, duration)
     if model is not None:
         model_enum = VideoModel.from_cli(model)
-        assert model_enum is not None  # narrows for type-checkers; from_cli only
-        # returns None for input None — we just guarded against that.
+        assert model_enum is not None  # from_cli returns None only for None
         cap = reference_cap_for(model_enum)
         if cap == 0:
             msg = f"{model} does not support R2V (reference-to-video)."
             raise click.UsageError(msg)
-        if len(refs) > cap:
-            msg = f"{model} allows at most {cap} reference image(s); got {len(refs)}."
-            raise click.UsageError(
-                msg,
-            )
+        if (total := len(refs) + len(reference_entities)) > cap:  # the DTO counts both
+            msg = f"{model} allows at most {cap} references (images + characters); got {total}."
+            raise click.UsageError(msg)
 
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
@@ -1870,7 +1871,7 @@ def r2v(
     help="Uniform aspect ratio for every link (continuity requirement).",
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
-@tool_option
+@tool_option("video")
 @out_file_option(
     help="Write link i's clip to FILE's stem plus _i (clip.mp4 -> clip_1.mp4, clip_2.mp4)."
 )
@@ -2000,6 +2001,8 @@ async def _run_extend(  # noqa: PLR0913
     project_name: str | None = None,
 ) -> None:
     """Submit N chained extends (labs) or one migrated extend (flow.google.com)."""
+    if media_id:
+        refuse_provider_media([media_id], route="video.extend")
     max_credits = resolve_max_credits(max_credits, get_settings().max_credits)
 
     # `chain` defaults jitter to 0.0, which ships unpaced runs and contradicts
@@ -2096,50 +2099,45 @@ async def _extend_migrated_session(  # noqa: PLR0913
     )
     path_key = source_video.stem if source_video is not None else media_id
     out_path = output_file or extend_output_path(get_settings().output_dir, media_id=path_key)
-    quiet_output = as_json or output_format in (
-        OutputFormat.JSON.value,
-        OutputFormat.ID.value,
-    )
+    quiet_output = as_json or output_format in (OutputFormat.JSON.value, OutputFormat.ID.value)
     visibility = ui_surface_visibility(get_settings(), "video extend")
     async with FlowApiClient(profile_dir=profile_dir, visibility=visibility) as client:
-        resolved_project = project_id
-        if resolved_project is None:
-            created = await client.create_project(
-                title=project_name or slugify_project_name(prompt)
+        resolved_project, title_warnings = await ensure_project(
+            client, project_id, project_name or slugify_project_name(prompt)
+        )
+        with reported_on_failure(title_warnings):  # #1804, catalog write included
+            outcome, target = await client.extend_video_migrated(
+                media_id=None if source_video is not None else media_id,
+                source_video=source_video,
+                project_id=resolved_project,
+                prompt=prompt,
+                aspect=aspect,
+                duration=duration,
+                reference_images=refs,
+                max_credits=max_credits,
+                out_path=out_path,
+                on_started=make_migrated_extend_on_started(
+                    profile_name=profile_name,
+                    profile_dir=profile_dir,
+                    project_id=resolved_project,
+                    source_media_id=None if source_video is not None else media_id,
+                    aspect=aspect,
+                    as_json=quiet_output,
+                    recorder=recorder,
+                    console=console,
+                ),
             )
-            resolved_project = created.project_id
-        outcome, target = await client.extend_video_migrated(
-            media_id=None if source_video is not None else media_id,
-            source_video=source_video,
-            project_id=resolved_project,
-            prompt=prompt,
-            aspect=aspect,
-            duration=duration,
-            reference_images=refs,
-            max_credits=max_credits,
-            out_path=out_path,
-            on_started=make_migrated_extend_on_started(
+            effective_media = outcome.source_media_id or media_id
+            _record_migrated_extend(
+                recorder,
+                target,
                 profile_name=profile_name,
                 profile_dir=profile_dir,
+                media_id=effective_media,
                 project_id=resolved_project,
-                source_media_id=None if source_video is not None else media_id,
-                aspect=aspect,
-                as_json=quiet_output,
-                recorder=recorder,
-                console=console,
-            ),
-        )
-    effective_media = outcome.source_media_id or media_id
-    _record_migrated_extend(
-        recorder,
-        target,
-        profile_name=profile_name,
-        profile_dir=profile_dir,
-        media_id=effective_media,
-        project_id=resolved_project,
-        outcome=outcome,
-        visibility=visibility.value,
-    )
+                outcome=outcome,
+                visibility=visibility.value,
+            )
     _report_migrated_extend(
         outcome,
         target,
@@ -2150,6 +2148,7 @@ async def _extend_migrated_session(  # noqa: PLR0913
         as_json=as_json,
         output_format=output_format,
         visibility=visibility.value,
+        warnings=title_warnings,
     )
 
 
@@ -2391,7 +2390,7 @@ async def _extend_session(  # noqa: PLR0913
 )
 @browser_visibility_option()
 @click.argument("source")
-@click.argument("prompts", nargs=-1, required=True)
+@click.argument("prompts", nargs=-1, required=True, callback=refuse_image_prompts)
 @click.option(
     "--aspect",
     default=None,
@@ -2525,11 +2524,9 @@ def extend(  # noqa: PLR0913
     )
     if dry_run:
         return
-    if not yes:
-        click.confirm(f"Submit {count} extend segment(s)?", abort=True)
 
     profile_name = _resolve_profile(profile)
-    try:
+    try:  # before the prompt: a refused --project-name must not ask to submit first (#1808)
         project_id = resolve_extend_project(
             project_id=project_id,
             project_name=project_name,
@@ -2539,6 +2536,8 @@ def extend(  # noqa: PLR0913
     except ConfigurationError as exc:
         refuse_unported_extend(exc, is_json=is_json, output_format=output_format)
         return
+    if not yes:
+        click.confirm(f"Submit {count} extend segment(s)?", abort=True)
     provider_dir = _make_provider_dir(profile_name)
     run_with_handlers(
         lambda: _run_extend(

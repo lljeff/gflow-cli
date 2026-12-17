@@ -14,7 +14,7 @@ import asyncio
 import json
 import sqlite3
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 import structlog
 
 from gflow_cli.api._sapisidhash import compute_sapisidhash
+from gflow_cli.api.generation_route import MEASURED_DIRECT_ASPECTS
 from gflow_cli.api.image import GenerateImageRequest, _build_batch_generate_images_body
 from gflow_cli.api.transports._common import (
     FLOW_URL,
@@ -34,6 +35,7 @@ from gflow_cli.api.transports._common import (
     await_url_settled,
     interpret_response,
     mint_batch_id,
+    unsupported_image_aspect_error,
 )
 from gflow_cli.api.transports._fingerprint import BrowserFingerprint, capture_fingerprint
 from gflow_cli.errors import (
@@ -209,7 +211,7 @@ class SapisidhashTransport:
 
         from gflow_cli.browser_manager import (
             disable_features_args,
-            ensure_profile_engine_compatible,
+            launch_browser_identity_async,
         )
         from gflow_cli.config import BrowserEngine
 
@@ -218,10 +220,11 @@ class SapisidhashTransport:
         async with ProfileLease(profile_dir):
             # #477 guard AFTER the lease: a pre-wait check would validate a
             # 'Last Version' the holder rewrites as it releases (TOCTOU).
-            ensure_profile_engine_compatible(profile_dir, None)
+            identity = await launch_browser_identity_async(profile_dir)
             async with async_playwright() as pw:
                 ctx = await pw.chromium.launch_persistent_context(
                     user_data_dir=str(profile_dir),
+                    **cast("Any", identity),
                     headless=True,
                     viewport={"width": 1280, "height": 720},
                     locale="en-US",
@@ -257,6 +260,12 @@ class SapisidhashTransport:
         Single-retry on 401 (SAPISID rotation); raises TransportTimeoutError
         if the call hangs beyond PER_CALL_TIMEOUT_S.
         """
+        if request.aspect not in MEASURED_DIRECT_ASPECTS:
+            raise unsupported_image_aspect_error(
+                request.aspect,
+                surface="the experimental sapisidhash transport",
+                remedy="drop --transport / GFLOW_CLI_TRANSPORT to use the default transport",
+            )
         if project_id is None:
             msg = "SapisidhashTransport requires an explicit project_id"
             raise ValueError(msg)

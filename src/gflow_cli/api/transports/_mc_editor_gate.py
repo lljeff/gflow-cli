@@ -11,9 +11,9 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from gflow_cli.api._engine import engine_timeout_errors, retryable_engine_errors
+from gflow_cli.api._flow_session import _is_target_closed  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.api.transports._common import (
     raise_if_known_landing,
     safe_page_url,
@@ -36,9 +36,11 @@ from gflow_cli.api.transports._mc_common import (
     READY_ANCHOR,
     ComposerKind,
     _recovery_detail,
+    guard_promo,
     is_at,
 )
-from gflow_cli.errors import UiSelectorDriftError
+from gflow_cli.api.transports._mc_page_guards import goto_migrated
+from gflow_cli.errors import NetworkError, TransportTimeoutError, UiSelectorDriftError
 from gflow_cli.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
@@ -105,7 +107,14 @@ class EditorGateMixin(AgentModeMixin):
             try:
                 await page.reload(wait_until="domcontentloaded", timeout=45_000)
                 kind = await self.ensure_editor(page, project_id)
-            except (PlaywrightError, UiSelectorDriftError) as exc:
+            except (
+                *retryable_engine_errors(),
+                TransportTimeoutError,
+                NetworkError,
+                UiSelectorDriftError,
+            ) as exc:
+                if _is_target_closed(exc):
+                    raise
                 # A reload or re-check that fails spends its attempt; real drift already
                 # surfaced on the first check above, so this ends in the usual exit 36.
                 log.warning("migrated.agent_only_reload_failed", error=str(exc)[:200])
@@ -120,7 +129,13 @@ class EditorGateMixin(AgentModeMixin):
         target = MIGRATED_PROJECT_URL.format(project_id=project_id)
         if not is_at(getattr(page, "url", ""), target):
             log.info("migrated.navigate", url=target)
-            await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
+            await goto_migrated(
+                page,
+                target,
+                at="migrated.ensure_editor",
+                page_label=f"flow.google.com's project page ({project_id})",
+                no_write_note="This request submitted nothing.",
+            )
         await self._dismiss_dialog(page)
         # The glue cookie banner intercepts pointer events over the composer
         # (2026-09-09 incident 8dc6c020); clear it before anything clicks.
@@ -234,7 +249,11 @@ class EditorGateMixin(AgentModeMixin):
         """One attempt at the modal the host shows over a fresh editor (the "Get
         started" changelog on a first visit, #593's twin): its ``close`` icon button,
         else Escape. Best-effort — a dialog that stays is reported by whichever
-        click it blocks next, with the overlay named there."""
+        click it blocks next, with the overlay named there.
+
+        The bonus-credit promo and the "What's new" changelog can open after this check
+        has looked, so they get a handler for the page's life instead (#1641, #1933)."""
+        await guard_promo(page)
         dialog = page.locator(DIALOG).first
         try:
             if not await dialog.is_visible():
@@ -273,7 +292,7 @@ class EditorGateMixin(AgentModeMixin):
         """
         try:
             await locator.click(timeout=timeout)
-        except PlaywrightTimeoutError as e:
+        except engine_timeout_errors() as e:
             raise UiSelectorDriftError(
                 detail=await self._why_the_click_missed(page, locator, named, timeout)
             ) from e

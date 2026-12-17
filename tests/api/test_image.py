@@ -88,6 +88,35 @@ class TestImageAspect:
         assert Aspect.from_cli("3:4") is Aspect.PORTRAIT_THREE_FOUR
         assert Aspect.PORTRAIT_THREE_FOUR.value == "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR"
 
+    @pytest.mark.parametrize(
+        ("cli", "expected", "wire"),
+        [
+            ("8:1", Aspect.LANDSCAPE_EIGHT_ONE, "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE"),
+            ("4:1", Aspect.LANDSCAPE_FOUR_ONE, "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE"),
+            (
+                "21:9",
+                Aspect.LANDSCAPE_TWENTY_ONE_NINE,
+                "IMAGE_ASPECT_RATIO_LANDSCAPE_TWENTY_ONE_NINE",
+            ),
+            ("3:2", Aspect.LANDSCAPE_THREE_TWO, "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO"),
+            ("5:4", Aspect.LANDSCAPE_FIVE_FOUR, "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR"),
+            ("1:8", Aspect.PORTRAIT_ONE_EIGHT, "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT"),
+            ("1:4", Aspect.PORTRAIT_ONE_FOUR, "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR"),
+            ("2:3", Aspect.PORTRAIT_TWO_THREE, "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE"),
+            ("4:5", Aspect.PORTRAIT_FOUR_FIVE, "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE"),
+        ],
+    )
+    def test_additional_dropdown_aspects_round_trip(
+        self, cli: str, expected: Aspect, wire: str
+    ) -> None:
+        from gflow_cli.api.image import ASPECT_TO_CLI, aspect_choices
+
+        assert Aspect.from_cli(cli) is expected
+        assert expected.value == wire
+        assert ASPECT_TO_CLI[expected] == cli
+        assert aspect_choices()[cli] == wire
+        assert len(aspect_choices()) == 14
+
     def test_default_when_none(self) -> None:
         assert Aspect.from_cli(None) is Aspect.PORTRAIT
 
@@ -110,6 +139,19 @@ class TestImageModel:
         assert Model.from_cli("nano2-lite") is Model.HARBOR_SEAL
         assert Model.from_cli("nano-banana-2-lite") is Model.HARBOR_SEAL
 
+    def test_nano3_aliases(self) -> None:
+        for alias in (
+            "nano3",
+            "nano-3",
+            "nano-banana-3",
+            "nano_banana_3",
+            "nanobanana3",
+            "beluga_thinking_med",
+            "beluga-thinking-med",
+            "NANO3",
+        ):
+            assert Model.from_cli(alias) is Model.BELUGA_THINKING_MED, alias
+
     def test_image4_alias(self) -> None:
         assert Model.from_cli("image4") is Model.IMAGEN_3_5
 
@@ -120,6 +162,7 @@ class TestImageModel:
         assert Model.NARWHAL.value == "NARWHAL"
         assert Model.GEM_PIX_2.value == "GEM_PIX_2"
         assert Model.HARBOR_SEAL.value == "HARBOR_SEAL"
+        assert Model.BELUGA_THINKING_MED.value == "BELUGA_THINKING_MED"
         assert Model.IMAGEN_3_5.value == "IMAGEN_3_5"
 
     def test_unknown_alias_raises(self) -> None:
@@ -193,6 +236,7 @@ class TestReferenceCap:
         assert reference_cap_for(Model.NARWHAL) == 10
         assert reference_cap_for(Model.GEM_PIX_2) == 10
         assert reference_cap_for(Model.HARBOR_SEAL) == 3
+        assert reference_cap_for(Model.BELUGA_THINKING_MED) == 14
         assert reference_cap_for(Model.IMAGEN_3_5) == 3
 
     def test_at_cap_is_allowed(self) -> None:
@@ -226,9 +270,23 @@ class TestReferenceCap:
         req = GenerateImageRequest(
             prompt="ten refs",
             model=Model.NARWHAL,
+            refs=tuple(ImageRef(f"ref-{i}") for i in range(10)),
+        )
+        assert len(req.refs) == 10
+
+    def test_nano3_allows_fourteen_and_rejects_fifteen(self) -> None:
+        req = GenerateImageRequest(
+            prompt="fourteen refs",
+            model=Model.BELUGA_THINKING_MED,
             refs=tuple(ImageRef(f"ref-{i}") for i in range(MAX_IMAGE_REFERENCES)),
         )
-        assert len(req.refs) == MAX_IMAGE_REFERENCES
+        assert len(req.refs) == 14
+        with pytest.raises(ValueError, match="at most 14"):
+            GenerateImageRequest(
+                prompt="fifteen refs",
+                model=Model.BELUGA_THINKING_MED,
+                refs=tuple(ImageRef(f"ref-{i}") for i in range(15)),
+            )
 
     def test_cap_counts_entities_with_image_refs(self) -> None:
         # Character entities count toward the SAME per-model cap as image refs.

@@ -19,7 +19,14 @@ from gflow_cli.api.transports._mc_submit_observe import ogiz0b_reply_images
 from gflow_cli.api.transports.direct_http import DirectHttpTransport, direct_can_serve
 from gflow_cli.api.transports.ui_automation import UiAutomationTransport
 from gflow_cli.config import get_settings
-from gflow_cli.errors import NetworkError, WafRejectionError, WireFormatError
+from gflow_cli.errors import (
+    MediaUploadRejectedError,
+    NetworkError,
+    ReferenceNotFoundError,
+    WafRejectionError,
+    WireFormatError,
+    exit_code_for,
+)
 from tests.api.transports.test_migrated_images import MEDIA, URL, WORKFLOW, image_payload
 
 
@@ -31,6 +38,24 @@ def _clean_flow_wire(monkeypatch: pytest.MonkeyPatch) -> Any:
     flow_wire.reset_state()
 
 
+def _project_direct_calls(transport: DirectHttpTransport) -> dict[str, Any]:
+    from gflow_cli.api.image_upscale import TargetResolution
+    from gflow_cli.api.transports.direct_http._upscale import UpscaleSource
+
+    return {
+        "upload_reference": lambda: transport.upload_reference(
+            project_id="proj-123", path=Path("image.png")
+        ),
+        "upscale_image_direct": lambda: transport.upscale_image_direct(
+            project_id="proj-123", media_id="media", resolution=TargetResolution.RES_2K
+        ),
+        "upscale_video_direct": lambda: transport.upscale_video_direct(
+            project_id="proj-123",
+            source=UpscaleSource("media", "workflow", "1080p", 0),
+        ),
+    }
+
+
 def test_direct_can_serve_plain_t2i() -> None:
     req = GenerateImageRequest(prompt="A cinematic view of mountains")
     assert direct_can_serve(req) is True
@@ -38,7 +63,10 @@ def test_direct_can_serve_plain_t2i() -> None:
 
 @pytest.mark.parametrize("aspect", list(Aspect))
 def test_direct_can_serve_every_measured_aspect(aspect: Aspect) -> None:
-    assert direct_can_serve(GenerateImageRequest(prompt="x", aspect=aspect)) is True
+    from gflow_cli.api.transports.frame_builder import _ASPECT_WIRE  # pyright: ignore[reportPrivateUsage]
+
+    expected = aspect in _ASPECT_WIRE
+    assert direct_can_serve(GenerateImageRequest(prompt="x", aspect=aspect)) is expected
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
@@ -50,7 +78,6 @@ def test_direct_can_serve_every_count_flow_offers(count: int) -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"refs": (ImageRef(name="00000000-0000-0000-0000-000000000001"),)},
         {"ref_paths": (Path("image.png"),)},
         {"reference_entities": ("entity-1",)},
         {"instructions": (AgentInstruction(text="keep lighting dark"),)},
@@ -63,13 +90,14 @@ def test_direct_can_serve_excluded_shapes(kwargs: dict[str, object]) -> None:
     assert direct_can_serve(req) is False
 
 
-@pytest.mark.parametrize("model", [Model.HARBOR_SEAL, Model.GEM_PIX_2])
+@pytest.mark.parametrize("model", [Model.HARBOR_SEAL, Model.GEM_PIX_2, Model.BELUGA_THINKING_MED])
 @pytest.mark.parametrize(
     "kwargs",
     [
         {"count": 2},
         {"aspect": Aspect.LANDSCAPE},
-        {"refs": (ImageRef(name="r", in_project=True, display_name="r"),)},
+        # one reference is measured (#1906); two are not, for these models
+        {"refs": (ImageRef(name="r"), ImageRef(name="s"))},
         {"reference_entities": ("entity-1",), "reference_entity_names": ("Alice",)},
         {"reference_entity_names": ("Alice",)},
     ],
@@ -99,6 +127,81 @@ def test_ogiz0b_reply_images_success() -> None:
     assert img.dimensions == (1376, 768)
     assert img.display_name == "Blue cup"
     assert img.fife_url == URL
+
+
+def test_ogiz0b_reply_images_ask_for_the_full_size_image() -> None:
+    """#2086: the bare ``/asb/`` token serves a 512 px preview; ``=s0`` serves the original."""
+    bare = f"https://lh3.googleusercontent.com/asb/{MEDIA}_token"
+    payload = image_payload()
+    payload[0][0][0][6][0][13] = bare  # type: ignore[index]
+    frame_json = json.dumps(
+        [["wrb.fr", "ogiZ0b", json.dumps(payload), None, None, None, "generic"]]
+    )
+    images = ogiz0b_reply_images(f")]}}'\n{frame_json}", GenerateImageRequest(prompt="a blue cup"))
+    assert [img.fife_url for img in images] == [f"{bare}=s0"]
+
+
+def _ogiz0b_text_with_url(image_url: str) -> str:
+    payload = image_payload()
+    payload[0][0][0][6][0][13] = image_url  # type: ignore[index]
+    frame_json = json.dumps(
+        [["wrb.fr", "ogiZ0b", json.dumps(payload), None, None, None, "generic"]]
+    )
+    return f")]}}'\n{frame_json}"
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url"),
+    [
+        (
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s0",
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s0",
+        ),
+        (
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s512-rw",
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s0",
+        ),
+        (
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=w512-h512",
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s0",
+        ),
+        (
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token?Expires=1",
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token?Expires=1",
+        ),
+        (URL, URL),
+    ],
+    ids=["already-s0", "preview-s512-rw", "preview-w512-h512", "asb-with-query", "signed-cdn"],
+)
+def test_ogiz0b_reply_images_full_size_normalization_is_idempotent(
+    raw_url: str, expected_url: str
+) -> None:
+    """#2086: existing ``=s0`` or size params are never doubled; query URLs stay untouched."""
+    req = GenerateImageRequest(prompt="a blue cup")
+    first = ogiz0b_reply_images(_ogiz0b_text_with_url(raw_url), req)
+    assert [img.fife_url for img in first] == [expected_url]
+    # Re-parsing an already-normalised URL must yield the exact same URL.
+    second = ogiz0b_reply_images(_ogiz0b_text_with_url(first[0].fife_url), req)
+    assert [img.fife_url for img in second] == [expected_url]
+
+
+def test_ogiz0b_reply_images_preserves_download_host_validation() -> None:
+    """#2086: normalising ``/asb/`` URLs keeps Google host validation intact."""
+    from gflow_cli.api._flow_generation import (  # pyright: ignore[reportPrivateUsage]
+        _validate_fife_url,
+    )
+
+    req = GenerateImageRequest(prompt="a blue cup")
+    good = ogiz0b_reply_images(
+        _ogiz0b_text_with_url(f"https://lh3.googleusercontent.com/asb/{MEDIA}_token"), req
+    )
+    _validate_fife_url(good[0].fife_url)
+
+    untrusted = ogiz0b_reply_images(
+        _ogiz0b_text_with_url(f"https://evil.example/asb/{MEDIA}_token"), req
+    )
+    with pytest.raises(ValueError, match="unexpected host"):
+        _validate_fife_url(untrusted[0].fife_url)
 
 
 def test_ogiz0b_reply_images_no_frame() -> None:
@@ -198,6 +301,29 @@ async def test_direct_http_happy_path(
     assert transport.last_image_route == "migrated"
     assert not ui_called
     assert post_count == 1
+
+
+@pytest.mark.asyncio
+async def test_direct_http_submit_normalises_bare_asb_url_to_full_size(
+    transport: DirectHttpTransport, mock_mint_and_body: None
+) -> None:
+    """#2086: direct submit normalises a bare ``/asb/`` reply URL to ``=s0``."""
+    bare = f"https://lh3.googleusercontent.com/asb/{MEDIA}_token"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200, text='<html>"SNlM0e":"at-x","FdrFJe":"sid","cfb2h":"boq_x"</html>'
+            )
+        if request.method == "POST":
+            return httpx.Response(200, text=_ogiz0b_text_with_url(bare))
+        return httpx.Response(404)
+
+    transport._http_transport = httpx.MockTransport(handler)
+    images = await transport.generate_images(
+        project_id="proj-123", request=GenerateImageRequest(prompt="a blue cup")
+    )
+    assert [img.fife_url for img in images] == [f"{bare}=s0"]
 
 
 @pytest.mark.asyncio
@@ -564,6 +690,55 @@ async def test_direct_http_no_profile_dir_falls_back(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method", ["upload_reference", "upscale_image_direct", "upscale_video_direct"]
+)
+async def test_project_direct_methods_refuse_environment_before_tokens(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """All three project direct entry points reject a configured reason before token setup."""
+    monkeypatch.setattr(transport, "_why_not_direct_upload", lambda: "proxy_configured")
+    source = MagicMock()
+    transport._source_for = MagicMock(return_value=source)  # type: ignore[method-assign]
+
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await _project_direct_calls(transport)[method]()
+
+    assert ended.value.outcome == NotSent("proxy_configured")
+    transport._source_for.assert_not_called()  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method", ["upload_reference", "upscale_image_direct", "upscale_video_direct"]
+)
+async def test_project_direct_methods_refuse_without_profile_before_tokens(
+    transport: DirectHttpTransport, method: str
+) -> None:
+    transport._profile_dir = None
+    transport._source_for = MagicMock()  # type: ignore[method-assign]
+
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await _project_direct_calls(transport)[method]()
+
+    assert ended.value.outcome == NotSent("no_profile_dir")
+    transport._source_for.assert_not_called()  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method", ["upload_reference", "upscale_image_direct", "upscale_video_direct"]
+)
+async def test_project_direct_methods_require_setup(
+    transport: DirectHttpTransport, method: str
+) -> None:
+    transport._setup_done = False
+    transport._page = None
+    with pytest.raises(RuntimeError, match=rf"must be called before {method}\(\)"):
+        await _project_direct_calls(transport)[method]()
+
+
+@pytest.mark.asyncio
 async def test_direct_http_route_not_migrated_falls_back(
     transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch, mock_mint_and_body: None
 ) -> None:
@@ -777,6 +952,8 @@ async def test_direct_http_setup_stores_profile_dir(tmp_path: Path) -> None:
         # Measured live on direct ogiZ0b, 2026-11-27 (#1549).
         (Model.HARBOR_SEAL, "HARBOR_SEAL"),
         (Model.GEM_PIX_2, "GEM_PIX_2"),
+        # Measured live on direct ogiZ0b, 2026-12-09 (#1922).
+        (Model.BELUGA_THINKING_MED, "BELUGA_THINKING_MED"),
     ],
 )
 async def test_direct_http_sends_the_migrated_wire_model(
@@ -802,7 +979,7 @@ async def test_direct_http_sends_the_migrated_wire_model(
     assert builder.call_args.kwargs["model"] == wire
 
 
-_MEASURED_MODELS = (Model.NARWHAL, Model.HARBOR_SEAL, Model.GEM_PIX_2)
+_MEASURED_MODELS = (Model.NARWHAL, Model.HARBOR_SEAL, Model.GEM_PIX_2, Model.BELUGA_THINKING_MED)
 
 
 @pytest.mark.parametrize("model", _MEASURED_MODELS)
@@ -855,9 +1032,20 @@ def test_direct_can_serve_one_in_project_reference(count: int) -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"refs": (_IN_PROJECT, replace(_IN_PROJECT, name="00000000-0000-0000-0000-000000000003"))},
-        {"refs": (replace(_IN_PROJECT, display_name=""),)},
-        {"refs": (replace(_IN_PROJECT, in_project=False),)},
+        # several references with count 2, or more than were measured (#1906)
+        {
+            "refs": (
+                _IN_PROJECT,
+                replace(_IN_PROJECT, name="00000000-0000-0000-0000-000000000003"),
+            ),
+            "count": 2,
+        },
+        {
+            "refs": tuple(
+                replace(_IN_PROJECT, name=f"00000000-0000-0000-0000-00000000001{i}")
+                for i in range(5)
+            )
+        },
     ],
 )
 def test_direct_can_serve_refuses_unmeasured_reference_shapes(kwargs: dict[str, object]) -> None:
@@ -965,6 +1153,33 @@ async def test_direct_http_sends_reference_with_multiple_seeds(
     assert len(kwargs["entry_seeds"]) == 2
     assert kwargs["references"] == ((_IN_PROJECT.name, _IN_PROJECT.display_name),)
     assert kwargs["characters"] == ()
+
+
+@pytest.mark.asyncio
+async def test_an_uncaptioned_out_of_project_reference_is_sent_with_a_stand_in_caption(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#933: a UUID gflow never catalogued (or catalogued with no caption) goes direct; the
+    chip needs a name, and Flow shows the media's own caption whatever it is."""
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    builder = MagicMock(return_value="f.req=mock_body&at=at-x&")
+    monkeypatch.setattr("gflow_cli.api.transports.direct_http._images.build_ogiz0b_body", builder)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200, text='<html>"SNlM0e":"at-x","FdrFJe":"sid","cfb2h":"boq_x"</html>'
+            )
+        return httpx.Response(200, text=_valid_ogiz0b_text())
+
+    transport._http_transport = httpx.MockTransport(handler)
+    foreign = ImageRef(name="00000000-0000-0000-0000-000000000009")
+    req = GenerateImageRequest(prompt="at night", refs=(foreign,))
+    images = await transport.generate_images(project_id="proj-123", request=req)
+    assert images[0].transport == "direct_http"
+    assert builder.call_args.kwargs["references"] == ((foreign.name, "image"),)
 
 
 @pytest.mark.asyncio
@@ -1291,18 +1506,7 @@ async def test_a_bare_mention_is_resolved_to_the_project_character_id(
     assert images[0].transport == "direct_http"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("names", [(), ("Skipper", "Skipper")])
-async def test_a_mention_with_no_or_several_matches_falls_back_before_any_post(
-    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]
-) -> None:
-    monkeypatch.setattr(
-        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
-    )
-    monkeypatch.setattr(
-        "gflow_cli.api.transports.direct_http._images.read_project",
-        AsyncMock(return_value=_project_with(*names)),
-    )
+def _no_post_transport(transport: DirectHttpTransport) -> list[bool]:
     posts: list[bool] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1313,13 +1517,107 @@ async def test_a_mention_with_no_or_several_matches_falls_back_before_any_post(
         )
 
     transport._http_transport = httpx.MockTransport(handler)
+    return posts
+
+
+@pytest.mark.asyncio
+async def test_a_mention_with_several_matches_falls_back_before_any_post(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    monkeypatch.setattr(
+        "gflow_cli.api.transports.direct_http._images.read_project",
+        AsyncMock(return_value=_project_with("Skipper", "Skipper")),
+    )
+    posts = _no_post_transport(transport)
     ui = _watch_ui(transport)
     req = GenerateImageRequest(prompt="Skipper on a pier", reference_entity_names=("Skipper",))
     with pytest.raises(DirectAttemptEnded) as ended:
         await transport.generate_images(project_id="proj-123", request=req)
-    assert ended.value.outcome == NotSent(f"character_matches:{len(names)}")
+    assert ended.value.outcome == NotSent("character_matches:2")
     assert ui == []  # the transport never runs the UI path; the loop does
     assert posts == []
+
+
+@pytest.mark.asyncio
+async def test_a_mention_the_project_read_lacks_is_refused_with_exit_32(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1682: the project read proves the name absent, so the UI picker is never driven.
+
+    A ``NotSent`` here made the retry loop fall back to the picker, whose miss on the CLI
+    ended in a ``Locator.click`` timeout instead of the typed refusal the catalog gives."""
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    monkeypatch.setattr(
+        "gflow_cli.api.transports.direct_http._images.read_project",
+        AsyncMock(return_value=_project_with("Mate")),
+    )
+    posts = _no_post_transport(transport)
+    ui = _watch_ui(transport)
+    req = GenerateImageRequest(
+        prompt="NoSuchName1333 by a window", reference_entity_names=("NoSuchName1333",)
+    )
+    with pytest.raises(ReferenceNotFoundError) as caught:
+        await transport.generate_images(project_id="proj-123", request=req)
+    assert exit_code_for(caught.value) == 32
+    assert "NoSuchName1333" in caught.value.detail
+    assert caught.value.charged == "no"
+    assert "gflow character list" in (caught.value.remediation_hint or "")
+    assert ui == []
+    assert posts == []
+
+
+@pytest.mark.asyncio
+async def test_a_stale_entity_id_still_falls_back_before_any_post(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An id the read does not hold is not refused here: the UI decides, as before."""
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    monkeypatch.setattr(
+        "gflow_cli.api.transports.direct_http._images.read_project",
+        AsyncMock(return_value=_project_with("Skipper")),
+    )
+    posts = _no_post_transport(transport)
+    req = GenerateImageRequest(
+        prompt="Skipper on a pier",
+        reference_entities=("entity-stale",),
+        reference_entity_names=("Skipper",),
+    )
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await transport.generate_images(project_id="proj-123", request=req)
+    assert ended.value.outcome == NotSent("character_matches:0")
+    assert posts == []
+
+
+@pytest.mark.asyncio
+async def test_the_built_frame_reports_the_references_its_body_carries(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1682: the direct route's twin of ``migrated.image_submit_guarded``: the media and
+    character ids read back from the ogiZ0b body that is sent, not from the request."""
+    from structlog.testing import capture_logs
+
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    monkeypatch.setattr(
+        "gflow_cli.api.transports.direct_http._images.read_project",
+        AsyncMock(return_value=_project_with("Mate", "Skipper")),
+    )
+    transport._http_transport = _shell_and(httpx.Response(200, text=_valid_ogiz0b_text()))
+    req = GenerateImageRequest(prompt="Skipper on a pier", reference_entity_names=("Skipper",))
+    with capture_logs() as logs:
+        await transport.generate_images(project_id="proj-123", request=req)
+    built = [e for e in logs if e["event"] == "direct.frame_built"]
+    assert built, logs
+    assert (built[-1]["body_media"], built[-1]["body_characters"]) == (0, 1)
+    assert built[-1]["entity_ids"] == ["entity-1"]
 
 
 @pytest.mark.asyncio
@@ -1464,6 +1762,32 @@ async def test_a_local_file_is_uploaded_with_one_direct_maseq_post(
 
 
 @pytest.mark.asyncio
+async def test_an_upload_mint_failure_is_not_sent(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200, text='<html>"SNlM0e":"at-x","FdrFJe":"sid","cfb2h":"boq_x"</html>'
+            )
+        posts.append(request.url.params["rpcids"])
+        return httpx.Response(200, text=_maseq_reply())
+
+    transport._http_transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(side_effect=RuntimeError("no page"))
+    )
+
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await transport.upload_reference(project_id="proj-123", path=_png(tmp_path))
+
+    assert ended.value.outcome == NotSent("mint_failure:RuntimeError")
+    assert posts == []
+
+
+@pytest.mark.asyncio
 async def test_an_upload_that_cannot_start_uses_the_ui_upload(
     transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1495,6 +1819,49 @@ async def test_an_upload_failing_after_the_send_is_not_resent(
     assert ended.value.error.next_action == "reconcile"
     assert "upload" in (ended.value.error.remediation_hint or "")
     ui.assert_not_awaited()
+
+
+def _maseq_error(code: int) -> httpx.Response:
+    frame = [["wrb.fr", "maseQ", None, None, None, [code, None, [["SOME_REASON"]]], "generic"]]
+    return httpx.Response(200, text=")]}'\n" + json.dumps(frame))
+
+
+@pytest.mark.asyncio
+async def test_an_upload_flow_refuses_as_invalid_is_media_upload_rejected(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#1200: INVALID_ARGUMENT for the upload stored nothing, so it is exit 27."""
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    transport._http_transport = _shell_and(_maseq_error(3))
+    monkeypatch.setattr(UiAutomationTransport, "upload_reference", AsyncMock())
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await transport.upload_reference(project_id="proj-123", path=_png(tmp_path))
+    error = ended.value.error
+    assert isinstance(error, MediaUploadRejectedError)
+    assert exit_code_for(error) == 27
+    hint = error.remediation_hint or ""
+    assert "nothing was uploaded" in hint
+    assert "generation was aborted" not in hint
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [8, 13, 16])
+async def test_an_upload_error_frame_of_another_code_stays_indeterminate(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code: int
+) -> None:
+    """Quota, internal or auth codes say nothing about the file: reconcile, never exit 27."""
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    transport._http_transport = _shell_and(_maseq_error(code))
+    monkeypatch.setattr(UiAutomationTransport, "upload_reference", AsyncMock())
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await transport.upload_reference(project_id="proj-123", path=_png(tmp_path))
+    assert isinstance(ended.value.outcome, Indeterminate)
+    assert isinstance(ended.value.error, NetworkError)
+    assert ended.value.error.next_action == "reconcile"
 
 
 @pytest.mark.asyncio
@@ -1559,3 +1926,125 @@ async def test_the_upload_mime_type_comes_from_the_bytes_not_the_name(
     portrait.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 32)
     await transport.upload_reference(project_id="proj-123", path=portrait)
     assert builder.call_args.kwargs["mime"] == "image/jpeg"
+
+
+def _ogiz0b_error(code: int) -> httpx.Response:
+    frame = [["wrb.fr", "ogiZ0b", None, None, None, [code], "generic"]]
+    return httpx.Response(200, text=")]}'\n" + json.dumps(frame))
+
+
+_FOREIGN = ImageRef(name="4f1b2c3d-1111-4222-8333-944455556666")
+
+
+@pytest.mark.asyncio
+async def test_a_reference_flow_cannot_find_is_reference_not_found(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#933, live: an unknown media id answers ogiZ0b with NOT_FOUND and the project gains
+    no image, so it is exit 32 (fix the input), not a reconcile."""
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    transport._http_transport = _shell_and(_ogiz0b_error(5))
+    req = GenerateImageRequest(prompt="at night", refs=(_FOREIGN,))
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await transport.generate_images(project_id="proj-123", request=req)
+    error = ended.value.error
+    assert isinstance(error, ReferenceNotFoundError)
+    assert exit_code_for(error) == 32
+    assert _FOREIGN.name in (error.detail or "")
+    # What the user sees: past the send the retry loop reports it as possibly billed, and
+    # the action stays the user's.
+    from gflow_cli.api._flow_retry import _stop_error
+    from gflow_cli.api.submit_policy import Stop
+
+    shown = _stop_error(Stop("reconcile"), ended.value, lambda _phase: None)  # type: ignore[arg-type]
+    assert (shown.charged, shown.resolved_next_action()) == ("maybe", "fix_input")
+
+
+@pytest.mark.asyncio
+async def test_not_found_on_a_project_the_read_did_not_find_stays_indeterminate(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#933 review: with the project unconfirmed (a mistyped --project), NOT_FOUND may be
+    about the project, so it is not blamed on a reference (which would also trigger the
+    #772 re-upload)."""
+    from gflow_cli.api.transports.direct_http import _session
+
+    monkeypatch.setattr(_session, "_found_projects", set())  # the read is answered unread
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    transport._http_transport = _shell_and(_ogiz0b_error(5))
+    req = GenerateImageRequest(prompt="at night", refs=(_FOREIGN,))
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await transport.generate_images(project_id="proj-123", request=req)
+    assert isinstance(ended.value.error, NetworkError)
+
+
+@pytest.mark.asyncio
+async def test_not_found_without_a_reference_stays_indeterminate(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    transport._http_transport = _shell_and(_ogiz0b_error(5))
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await transport.generate_images(
+            project_id="proj-123", request=GenerateImageRequest(prompt="x")
+        )
+    assert isinstance(ended.value.error, NetworkError)
+    assert ended.value.error.next_action == "reconcile"
+
+
+@pytest.mark.asyncio
+async def test_not_found_with_several_references_says_flow_names_none(
+    transport: DirectHttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flow's NOT_FOUND names no id: with several references the message lists them all
+    and says one or more is unknown (#1906)."""
+    monkeypatch.setattr(
+        "gflow_cli.api.recaptcha.TokenMinter.mint", AsyncMock(return_value="mock_token")
+    )
+    transport._http_transport = _shell_and(_ogiz0b_error(5))
+    first = replace(_FOREIGN, display_name="a")
+    other = replace(first, name="00000000-0000-0000-0000-000000000007")
+    req = GenerateImageRequest(prompt="at night", refs=(first, other))
+    with pytest.raises(DirectAttemptEnded) as ended:
+        await transport.generate_images(project_id="proj-123", request=req)
+    detail = ended.value.error.detail or ""
+    assert "one or more of the reference images" in detail
+    assert "one of those media ids" in (ended.value.error.remediation_hint or "")
+    assert first.name in detail and other.name in detail
+
+
+def test_direct_only_is_a_measured_shape_with_an_out_of_project_reference() -> None:
+    from gflow_cli.api.transports.direct_http._route import direct_only
+
+    assert direct_only(GenerateImageRequest(prompt="x", refs=(_FOREIGN,))) is True
+    assert direct_only(GenerateImageRequest(prompt="x", refs=(_IN_PROJECT,))) is False
+    captioned = replace(_FOREIGN, display_name="a")
+    two = (captioned, replace(captioned, name="00000000-0000-0000-0000-000000000007"))
+    assert direct_only(GenerateImageRequest(prompt="x", refs=two)) is True  # measured (#1906)
+    assert direct_only(GenerateImageRequest(prompt="x", refs=two, count=2)) is False  # UI: 36
+    assert direct_only(GenerateImageRequest(prompt="x")) is False
+    # An uncaptioned in-project ref: the composer refuses it, so direct is its only route.
+    bare = ImageRef("m-bare", in_project=True)
+    assert direct_only(GenerateImageRequest(prompt="x", refs=(bare,))) is True
+
+
+def test_direct_only_refusal_names_the_cause_except_on_labs() -> None:
+    from gflow_cli.api.transports.direct_http._route import direct_only_refusal
+
+    assert direct_only_refusal("flow_host_labs") is None
+    # Flow served labs: its driver references any media id, so the UI fallback stays.
+    assert direct_only_refusal("served_labs") is None
+    error = direct_only_refusal("proxy_configured")
+    assert error is not None
+    assert "proxy_configured" in (error.detail or "")
+    assert "no caption" in (error.detail or "")
+    # an uncaptioned image is already in the project: no advice to move it there
+    assert "from this --project" not in (error.remediation_hint or "").split(";")[0]
+    assert "uncaptioned" in (error.remediation_hint or "")
+    assert (exit_code_for(error), error.charged) == (11, "no")

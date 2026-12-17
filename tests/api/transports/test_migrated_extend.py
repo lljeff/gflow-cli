@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from gflow_cli.api.credit_cap import parse_credit_quote
+from gflow_cli.api.transports import _mc_common as mx_common
 from gflow_cli.api.transports import migrated_extend as mx
+from gflow_cli.api.transports._mc_page_guards import CHANGELOG_DISMISS
 from gflow_cli.api.transports.batchexecute import GenerationRecord
 from gflow_cli.api.video import VideoStarted
 from gflow_cli.errors import (
@@ -25,7 +27,10 @@ from gflow_cli.errors import (
     TransportTimeoutError,
     WireFormatError,
 )
-from gflow_cli.json_output import exit_code_for
+from gflow_cli.json_output import error_payload, exit_code_for
+
+if TYPE_CHECKING:
+    from playwright.async_api import Page
 
 PID = "95763401-d3f0-4a15-8226-e5322d7cd6d0"
 MEDIA = "648d2a96-1f02-4b6b-ad47-5a5dcaa7a932"
@@ -350,6 +355,9 @@ class _Page:
     def locator(self, selector: str) -> _Visibility:
         return _Visibility(selector in self.visible)
 
+    async def evaluate(self, *_a: Any, **_kw: Any) -> Any:
+        return None
+
 
 class _Visibility:
     def __init__(self, visible: bool) -> None:
@@ -503,12 +511,151 @@ async def test_the_happy_path_drives_the_measured_anchors_and_downloads(
 
 
 @pytest.mark.asyncio
+async def test_the_clip_editor_guards_the_late_promo_before_it_loads(
+    driver: dict[str, Any],
+) -> None:
+    # #1641: extend enters the clip editor directly, never through the editor gate, so
+    # the promo that opens after load would cover the add-clip click.
+    page = _Page(_zzl0ze())
+    guarded_before_goto: list[bool] = []
+    handlers: list[str] = []
+    goto = page.goto
+
+    async def add_locator_handler(locator: Any, _handler: Any, **_: Any) -> None:
+        handlers.append(locator.selector)
+
+    async def recording_goto(url: str, **kw: Any) -> None:
+        guarded_before_goto.append(bool(handlers))
+        await goto(url, **kw)
+
+    page.add_locator_handler = add_locator_handler  # type: ignore[attr-defined]
+    page.goto = recording_goto  # type: ignore[method-assign]
+    locator = page.locator
+
+    def named_locator(sel: str) -> Any:
+        loc = locator(sel)
+        loc.selector = sel  # type: ignore[attr-defined]
+        return loc
+
+    page.locator = named_locator  # type: ignore[method-assign]
+
+    await _run(page)
+
+    assert handlers == [mx_common.PROMO_DIALOG_CLOSE, CHANGELOG_DISMISS]
+    assert guarded_before_goto == [True]
+
+
+@pytest.mark.asyncio
 async def test_an_echo_of_the_source_workflow_is_a_failure(driver: dict[str, Any]) -> None:
     driver["workflow"] = WF  # the reply names the SOURCE clip's workflow
     page = _Page(_zzl0ze())
-    with pytest.raises(WireFormatError, match="source clip"):
+    with pytest.raises(WireFormatError, match="source clip") as info:
         await _run(page)
     assert page.routes == []  # the guard is removed on the failure path too
+    assert getattr(info.value, "completed_media_ids", None) is None  # the source is not new
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["observe", "clip_bytes"])
+async def test_untyped_error_after_started_names_the_extension_1761(
+    driver: dict[str, Any], monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """#1761: once Flow accepted the extend, an untyped failure names the extension."""
+    boom = RuntimeError("collection broke")
+
+    async def observe(_self: Any, _page: Any, **kwargs: Any) -> GenerationRecord:
+        kwargs["on_started"](VideoStarted(media_id=NEW_MEDIA, workflow_id=NEW_WF))
+        raise boom
+
+    async def fetch(_page: Any, _record: Any) -> bytes:
+        raise boom
+
+    if stage == "observe":
+        monkeypatch.setattr(mx.MigratedComposer, "submit_and_observe", observe)
+    else:
+        monkeypatch.setattr(mx.MigratedComposer, "fetch_mp4", staticmethod(fetch))
+    page = _Page(_zzl0ze())
+    with pytest.raises(RuntimeError) as info:
+        await _run(page)
+    assert info.value is boom
+    assert getattr(boom, "completed_media_ids", None) == [NEW_MEDIA]
+    assert page.routes == []
+
+
+@pytest.mark.asyncio
+async def test_cli_json_and_mcp_name_the_accepted_extension_1761(
+    driver: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """#1761: through the session, both envelopes name the extension as maybe-charged."""
+    from gflow_cli.api.client import FlowApiClient
+    from gflow_cli.config import Settings
+    from gflow_cli.mcp.tools import _gflow_error_dict  # pyright: ignore[reportPrivateUsage]
+
+    async def observe(_self: Any, _page: Any, **kwargs: Any) -> GenerationRecord:
+        kwargs["on_started"](VideoStarted(media_id=NEW_MEDIA, workflow_id=NEW_WF))
+        raise RuntimeError("collection broke")
+
+    async def inputs_ok(**_k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(mx.MigratedComposer, "submit_and_observe", observe)
+    monkeypatch.setattr(mx, "require_migrated_host", lambda _route: None)
+    monkeypatch.setattr(mx, "validate_extend_inputs", inputs_ok)
+    client = FlowApiClient(profile_dir=tmp_path / "profile", settings=Settings(home=tmp_path))
+    page = _Page(_zzl0ze())
+
+    async def checkout() -> Any:
+        return page
+
+    monkeypatch.setattr(client, "_checkout_page", checkout)
+    monkeypatch.setattr(client, "_checkin_page", lambda _p: None)
+    with pytest.raises(GFlowError) as info:
+        await client.extend_video_migrated(
+            project_id=PID, media_id=MEDIA, prompt="keep going", out_path=tmp_path / "x.mp4"
+        )
+    cli, mcp = error_payload(info.value)["error"], _gflow_error_dict(info.value)
+    for envelope in (cli, mcp):
+        assert envelope["completed_media_ids"] == [NEW_MEDIA]
+        assert (envelope["charged"], envelope["retryable"], envelope["next_action"]) == (
+            "maybe",
+            False,
+            "reconcile",
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_save_failure_after_the_extend_names_the_extension_1761(
+    driver: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """#1761: writing the finished extension locally fails; the error still names it."""
+    from gflow_cli.api import _flow_media_edit
+    from gflow_cli.api.client import FlowApiClient
+    from gflow_cli.config import Settings
+
+    async def inputs_ok(**_k: Any) -> None:
+        return None
+
+    async def failing_write(*_a: Any, **_k: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mx, "require_migrated_host", lambda _route: None)
+    monkeypatch.setattr(mx, "validate_extend_inputs", inputs_ok)
+    monkeypatch.setattr(_flow_media_edit, "write_asset_async", failing_write)
+    client = FlowApiClient(profile_dir=tmp_path / "profile", settings=Settings(home=tmp_path))
+    page = _Page(_zzl0ze())
+
+    async def checkout() -> Any:
+        return page
+
+    monkeypatch.setattr(client, "_checkout_page", checkout)
+    monkeypatch.setattr(client, "_checkin_page", lambda _p: None)
+    with pytest.raises(GFlowError) as info:
+        await client.extend_video_migrated(
+            project_id=PID, media_id=MEDIA, prompt="keep going", out_path=tmp_path / "x.mp4"
+        )
+    problem = error_payload(info.value)["error"]
+    assert problem["completed_media_ids"] == [NEW_MEDIA]
+    assert (problem["charged"], problem["retryable"]) == ("maybe", False)
 
 
 class _Route:
@@ -1079,6 +1226,90 @@ async def test_settings_slider_and_credit_cap_pass_and_refuse_pre_submit(
     assert driver["observe"] is None
 
 
+@pytest.mark.asyncio(loop_scope="module")
+async def test_only_the_active_visible_exact_upload_qualifies_for_enter(page: Page) -> None:
+    from gflow_cli.api.transports._mc_mention import _UPLOAD_OPTION_ACTIVE_JS
+
+    await page.set_content(
+        '<input value="sheet.png">'
+        '<button role="option" class="asset-item" hidden>'
+        '<span class="asset-title">sheet.png</span></button>'
+        '<button role="option" class="asset-item asset-item-active" id="wanted">'
+        '<span class="asset-title">sheet.png</span>Image</button>'
+        '<button role="option" class="asset-item" id="other">'
+        '<span class="asset-title">sheet.png copy</span></button>'
+    )
+    search = page.locator("input")
+    await search.focus()
+    query = {"selector": "button.asset-item[role=option]", "name": "sheet.png"}
+    assert await page.evaluate(_UPLOAD_OPTION_ACTIVE_JS, query)
+    await search.evaluate("(e) => e.setAttribute('aria-activedescendant', 'other')")
+    assert not await page.evaluate(_UPLOAD_OPTION_ACTIVE_JS, query)
+    await search.evaluate("(e) => e.setAttribute('aria-activedescendant', 'wanted')")
+    await page.locator("#wanted").evaluate("(e) => { e.hidden = true; }")
+    assert not await page.evaluate(_UPLOAD_OPTION_ACTIVE_JS, query)
+    await page.locator("#wanted").evaluate("(e) => { e.hidden = false; }")
+    await search.evaluate("(e) => e.blur()")
+    assert not await page.evaluate(_UPLOAD_OPTION_ACTIVE_JS, query)
+    await search.fill("  sheet.png")
+    await search.focus()
+    assert await page.evaluate(_UPLOAD_OPTION_ACTIVE_JS, {**query, "name": "  sheet.png"})
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_the_highlight_resolves_to_its_row_and_falls_back_to_the_active_class(
+    page: Page,
+) -> None:
+    from gflow_cli.api.transports._mc_mention import _UPLOAD_OPTION_ACTIVE_JS
+
+    await page.set_content(
+        '<input value="sheet.png">'
+        '<button role="option" class="asset-item" id="other">'
+        '<span class="asset-title">sheet.png copy</span></button>'
+        '<button role="option" class="asset-item asset-item-active" id="wanted">'
+        '<span class="asset-title" id="inner">sheet.png</span></button>'
+    )
+    search = page.locator("input")
+    await search.focus()
+    query = {"selector": "button.asset-item[role=option]", "name": "sheet.png"}
+    # An id on an element inside the row names that row.
+    await search.evaluate("(e) => e.setAttribute('aria-activedescendant', 'inner')")
+    assert await page.evaluate(_UPLOAD_OPTION_ACTIVE_JS, query)
+    # An id that resolves to nothing falls back to the row carrying the active class.
+    await search.evaluate("(e) => e.setAttribute('aria-activedescendant', 'gone')")
+    assert await page.evaluate(_UPLOAD_OPTION_ACTIVE_JS, query)
+    # aria-selected is a selection, not the keyboard highlight Enter commits.
+    await search.evaluate("(e) => e.removeAttribute('aria-activedescendant')")
+    await page.locator("#wanted").evaluate(
+        "(e) => { e.classList.remove('asset-item-active');"
+        " e.setAttribute('aria-selected', 'true'); }"
+    )
+    assert not await page.evaluate(_UPLOAD_OPTION_ACTIVE_JS, query)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_steps_lead_from_the_highlighted_row_down_to_the_exact_upload(page: Page) -> None:
+    from gflow_cli.api.transports._mc_mention import _UPLOAD_OPTION_STEPS_JS
+
+    await page.set_content(
+        '<input value="sheet.png" aria-activedescendant="a">'
+        '<button role="option" class="asset-item" id="a">'
+        '<span class="asset-title">sheet copy.png</span></button>'
+        '<button role="option" class="asset-item" id="b">'
+        '<span class="asset-title">sheet-2.png</span></button>'
+        '<button role="option" class="asset-item" id="c">'
+        '<span class="asset-title">sheet.png</span></button>'
+    )
+    search = page.locator("input")
+    await search.focus()
+    query = {"selector": "button.asset-item[role=option]", "name": "sheet.png"}
+    assert await page.evaluate(_UPLOAD_OPTION_STEPS_JS, query) == 2
+    await search.evaluate("(e) => e.setAttribute('aria-activedescendant', 'c')")
+    assert await page.evaluate(_UPLOAD_OPTION_STEPS_JS, query) == 0
+    await search.evaluate("(e) => e.blur()")
+    assert await page.evaluate(_UPLOAD_OPTION_STEPS_JS, query) == 0
+
+
 @pytest.mark.asyncio
 async def test_local_video_and_refs_upload_and_attach_flow(
     driver: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Any
@@ -1483,26 +1714,155 @@ def test_the_video_upload_budget_scales_with_the_file_size() -> None:
     assert cap == pytest.approx(120.0 + 1024)  # 1 GB at 1 MiB/s: ~19 minutes
 
 
-def test_the_click_time_bounding_prompt_adoption_is_taken_before_the_billed_click() -> None:
+@pytest.mark.asyncio
+async def test_the_click_time_bounding_prompt_adoption_is_taken_before_the_billed_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """``clicked_at`` bounds same-prompt adoption for t2v/i2v: a clip created before the
-    click is never adopted. Read after the click, a slow click widens that window."""
-    import inspect
+    click is rejected while one created during a slow click is adopted."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
 
-    from gflow_cli.api.transports._mc_submit_observe import SubmitObserveMixin
+    from gflow_cli.api.transports import _mc_multi_submit as multi_mod
 
-    source = inspect.getsource(SubmitObserveMixin.submit_and_observe)
-    assert source.index("clicked_at = time.time()") < source.index("named=SUBMIT_BUTTON")
+    now = [1000.0]
+    monkeypatch.setattr(multi_mod.time, "time", lambda: now[0])
+    monkeypatch.setattr(mx_common.time, "time", lambda: now[0])
+
+    def _match_record(
+        wf: str, media: str, *, status: int, created: int, url: str | None = None
+    ) -> list[Any]:
+        details: list[Any] = [None] * 14
+        details[0] = [created]
+        details[1] = "make sunset"
+        details[6] = [None, [["veo_3_1_i2v_s"]]]
+        details[8] = [status]
+        details[13] = 100 if status == 3 else None
+        tail = [[None] * 8 + [url]] if url is not None else None
+        return [wf, PID, media, None, None, details, None, tail]
+
+    old_wf = "00000000-0000-4000-8000-000000000001"
+    old_mid = "00000000-0000-4000-8000-000000000002"
+    new_wf = "00000000-0000-4000-8000-000000000003"
+    new_mid = "00000000-0000-4000-8000-000000000004"
+
+    class _FakeRoute:
+        async def fallback(self) -> None:
+            return None
+
+    class _FakeReq:
+        def __init__(self, rpcid: str, body: str) -> None:
+            self.url = f"https://flow.google.com/u/0/_/LabsUi/data/batchexecute?rpcids={rpcid}"
+            self.post_data = body
+
+    class _FakeResp:
+        def __init__(self, rpcid: str, body: str | None = None, *, req: Any = None) -> None:
+            self.url = f"https://flow.google.com/u/0/_/LabsUi/data/batchexecute?rpcids={rpcid}"
+            self._body = body
+            self.request = req
+
+        async def text(self) -> str:
+            if self._body is None:
+                raise RuntimeError("evicted")
+            return self._body
+
+    class _FakePage:
+        url = f"https://flow.google.com/project/{PID}"
+
+        def __init__(self) -> None:
+            self._listeners: dict[str, list[Any]] = {}
+            self._routes: list[Any] = []
+
+        def on(self, ev: str, cb: Any) -> None:
+            self._listeners.setdefault(ev, []).append(cb)
+
+        def remove_listener(self, ev: str, cb: Any) -> None:
+            if cb in self._listeners.get(ev, []):
+                self._listeners[ev].remove(cb)
+
+        def locator(self, _sel: str) -> Any:
+            return MagicMock()
+
+        async def route(self, _glob: str, handler: Any) -> None:
+            self._routes.append(handler)
+
+        async def unroute(self, _glob: str, handler: Any) -> None:
+            if handler in self._routes:
+                self._routes.remove(handler)
+
+        async def emit_request(self, req: _FakeReq) -> None:
+            for handler in list(self._routes):
+                await handler(_FakeRoute(), req)
+            for cb in list(self._listeners.get("request", [])):
+                cb(req)
+
+        async def emit_response(self, resp: _FakeResp) -> None:
+            for cb in list(self._listeners.get("response", [])):
+                await cb(resp)
+
+    page = _FakePage()
+    comp = MagicMock()
+    comp._await_submit_enabled = AsyncMock()
+
+    async def await_terminal(terminal: Any, _done_no_url: Any, **_kwargs: Any) -> GenerationRecord:
+        return terminal.result()
+
+    comp._await_terminal = AsyncMock(side_effect=await_terminal)
+    listing = [
+        _match_record(old_wf, old_mid, status=3, created=900, url="https://x/old.mp4"),
+        _match_record(new_wf, new_mid, status=3, created=1010, url="https://x/new.mp4"),
+    ]
+    comp._read_listing = AsyncMock(return_value=listing)
+    session = multi_mod.VideoSubmitSession(
+        multi_mod.SubmitConfig(
+            composer=comp,
+            page=page,  # type: ignore[arg-type]
+            poll_timeout_s=2.0,
+            reply_budget_s=0.05,
+            on_started=None,
+            project_id=PID,
+            submit_rpcs=("fZytfe",),
+            adopt_prompt="make sunset",
+        )
+    )
+    click_entry_ts: list[float] = []
+    req_body = _body("fZytfe", [[[[None, WF], [None, None, [[["make sunset"]]]], "veo_3_1_i2v_s"]]])
+
+    async def slow_click(*_a: Any, **_kw: Any) -> None:
+        click_entry_ts.append(session.clicked_at)
+        now[0] = 1200.0  # click takes 200s (> PROMPT_MATCH_MARGIN_S=15s)
+
+        async def drive() -> None:
+            req = _FakeReq("fZytfe", req_body)
+            await page.emit_request(req)
+            await page.emit_response(_FakeResp("fZytfe", None, req=req))
+            poll_inner = json.dumps([_match_record(new_wf, new_mid, status=6, created=1010)])
+            poll_body = ")]}'\n" + json.dumps([["wrb.fr", "as29s", poll_inner, None, None, None]])
+            await page.emit_response(_FakeResp("as29s", poll_body))
+
+        asyncio.create_task(drive())
+
+    comp._click = AsyncMock(side_effect=slow_click)
+    recs = await session.run()
+    assert click_entry_ts == [1000.0]
+    assert session.by_prompt is not None and session.by_prompt.clicked_at == 1000.0
+    assert [r.media_id for r in recs] == [new_mid]
 
 
 class _UploadPage:
-    """The toolbar uploader's surface: ``scenario`` runs when the file is handed over."""
+    """The toolbar uploader's surface: ``scenario`` runs when the file is handed over.
+
+    ``dialogs`` counts generic ``[role='dialog']`` elements, ``consent`` Flow's own
+    ``<flow-upload-consent-dialog>``; a scenario opening the consent raises both.
+    """
 
     URL = "https://aisandbox-pa.googleapis.com/upload/v1/flow/upload/video/abc"
 
     def __init__(self, scenario: Any) -> None:
-        self.scenario, self.dialogs, self.clicks = scenario, 0, []
+        self.scenario, self.dialogs, self.consent, self.clicks = scenario, 0, 0, []
         self.listeners: dict[str, list[Any]] = {}
         self.files: Any = None
+        self.pending: Any = None
 
     def on(self, event: str, fn: Any) -> None:
         self.listeners.setdefault(event, []).append(fn)
@@ -1517,6 +1877,8 @@ class _UploadPage:
             first = property(lambda self: self)
 
             async def count(self) -> int:
+                if selector == "flow-upload-consent-dialog":
+                    return page.consent
                 return page.dialogs if "dialog" in selector else 1
 
             async def click(self, **_kw: Any) -> None:
@@ -1566,11 +1928,11 @@ async def _coro(value: Any) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_video_upload_detects_the_rights_dialog_and_never_accepts_it(
+async def test_video_upload_detects_a_dialog_and_never_accepts_it(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flow's one-time "rights to use this video" dialog, with nothing sent, is exit 27
-    naming the video remediation; gflow clicks only the toolbar add and upload entries."""
+    """A generic dialog still open when the budget runs out, with nothing sent, is exit 27
+    asking a person to read it (#1917); gflow clicks only the toolbar add and upload entries."""
     from gflow_cli.api.transports import _mc_upload_video as uv
     from gflow_cli.errors import MediaUploadRejectedError
 
@@ -1582,11 +1944,212 @@ async def test_video_upload_detects_the_rights_dialog_and_never_accepts_it(
         page.dialogs += 1
 
     page = _UploadPage(rights_dialog)
-    with pytest.raises(MediaUploadRejectedError, match="upload-terms") as caught:
+    with pytest.raises(MediaUploadRejectedError, match="a dialog opened") as caught:
         await uv.upload_video(page, PID, clip)  # type: ignore[arg-type]
-    assert "upload any video by hand" in (caught.value.remediation_hint or "")
+    # Not the consent element: the generic class, never exit 46 (#1496 scenario 3), and
+    # never "consent": accept-upload-terms cannot clear an error or quota dialog (#1917).
+    assert type(caught.value) is MediaUploadRejectedError
+    assert exit_code_for(caught.value) == 27
+    assert caught.value.resolved_next_action() == "none"
+    assert "read the dialog" in (caught.value.remediation_hint or "")
+    assert "video upload" in (caught.value.remediation_hint or "")
     assert len(page.clicks) == 2  # toolbar add, then its upload entry: no dialog button
     assert str(page.files).endswith(".mp4")  # a staged path, never the bytes in memory
+
+
+@pytest.mark.asyncio
+async def test_the_video_consent_dialog_fails_fast_naming_the_profile_storage(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``<flow-upload-consent-dialog>`` blocks the send until a human accepts, so the
+    upload stops at the next poll instead of the size-scaled budget (#1540), and the
+    remediation says the video consent lives in the gflow profile, not the account."""
+    import time
+
+    from gflow_cli.api.transports import _mc_upload_consent as consent
+    from gflow_cli.api.transports import _mc_upload_video as uv
+    from gflow_cli.errors import MediaUploadRejectedError
+
+    monkeypatch.setattr(uv, "VIDEO_UPLOAD_BASE_S", 600.0)
+    monkeypatch.setattr(consent, "_POLL_S", 0.01)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00")
+
+    async def consent(page: _UploadPage) -> None:
+        page.dialogs += 1
+        page.consent += 1
+
+    page = _UploadPage(consent)
+    started = time.monotonic()
+    with pytest.raises(MediaUploadRejectedError, match="flow-upload-consent-dialog") as caught:
+        await uv.upload_video(page, PID, clip)  # type: ignore[arg-type]
+    assert time.monotonic() - started < 5
+    hint = caught.value.remediation_hint or ""
+    # accept-upload-terms comes first, followed by gflow auth open, then manual Chrome.
+    assert "gflow auth open" in hint
+    assert (
+        hint.index("accept-upload-terms")
+        < hint.index("gflow auth open")
+        < hint.index("--user-data-dir=<profile_dir>")
+        < hint.index("upload a video")
+    )
+    assert "upload any video" not in hint
+    assert "once per account" not in hint
+    assert "--password-store=basic" in hint  # #222
+    assert "--use-mock-keychain" in hint  # #1787
+    assert "macOS" in hint
+    assert "gflow serve" in hint
+    assert "gflow mcp run" in hint
+    # The consent element itself: ask the account owner, not "fix your file" (#1496).
+    from gflow_cli.errors import UploadConsentRequiredError
+
+    assert isinstance(caught.value, UploadConsentRequiredError)
+    assert exit_code_for(caught.value) == 46
+    assert caught.value.to_problem_details()["next_action"] == "consent"
+    assert len(page.clicks) == 2  # never a click on the consent dialog
+
+
+@pytest.mark.asyncio
+async def test_a_consent_dialog_after_the_upload_left_is_not_blamed_for_the_wait(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A modal that opens once the upload request is already out does not block it, so the
+    driver keeps waiting and a missing reply reports a slow Flow, never "no request left"."""
+    from gflow_cli.api.transports import _mc_upload_consent as consent_mod
+    from gflow_cli.api.transports import _mc_upload_video as uv
+    from gflow_cli.errors import MediaUploadRejectedError
+
+    monkeypatch.setattr(uv, "VIDEO_UPLOAD_BASE_S", 0.2)
+    monkeypatch.setattr(consent_mod, "_POLL_S", 0.01)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00")
+
+    async def sent_then_dialog(page: _UploadPage) -> None:
+        await page.fire(sent=True)
+        page.dialogs += 1
+        page.consent += 1
+
+    page = _UploadPage(sent_then_dialog)
+    with pytest.raises(MediaUploadRejectedError) as caught:
+        await uv.upload_video(page, PID, clip)  # type: ignore[arg-type]
+    assert "the request left the page and Flow did not answer" in str(caught.value)
+    assert "no upload request" not in str(caught.value)
+    # #1914: a sent clip may be stored, so the hint matches next_action "reconcile".
+    assert caught.value.resolved_next_action() == "reconcile"
+    assert "check the project" in caught.value.remediation_hint
+    assert '(upload="clip")' in str(caught.value)  # Flow lists a video by its stem
+
+
+@pytest.mark.asyncio
+async def test_a_generic_dialog_during_an_upload_does_not_fail_fast(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only ``<flow-upload-consent-dialog>`` ends the wait early: any other dialog leaves
+    the upload running, and a reply that lands several polls later is the answer."""
+    import asyncio
+
+    from gflow_cli.api.transports import _mc_upload_consent as consent
+    from gflow_cli.api.transports import _mc_upload_video as uv
+
+    monkeypatch.setattr(consent, "_POLL_S", 0.01)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00")
+    reply = json.dumps({"mediaId": UPLOADED_WF, "media": {"workflowId": UPLOADED_MEDIA}})
+
+    async def dialog_then_reply(page: _UploadPage) -> None:
+        page.dialogs += 1
+
+        async def later() -> None:
+            await asyncio.sleep(0.1)  # ~10 consent probes see the generic dialog first
+            await page.fire(sent=True, status=200, body=reply)
+
+        page.pending = asyncio.create_task(later())
+
+    page = _UploadPage(dialog_then_reply)
+    assert await uv.upload_video(page, PID, clip) == UPLOADED_MEDIA  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_a_consent_element_seen_only_when_the_budget_ran_out_is_still_consent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The timeout branch checks the consent element against its baseline too, so a
+    consent dialog the polls missed is exit 46 with the image wording (#1496 scenario 4)."""
+    from gflow_cli.errors import UploadConsentRequiredError
+
+    async def timeout(*_a: Any, **_kw: Any) -> Any:
+        raise TimeoutError
+
+    monkeypatch.setattr(mx_common, "await_reply_or_consent", timeout)
+
+    async def consent(page: _UploadPage) -> None:
+        page.dialogs += 1
+        page.consent += 1
+
+    with pytest.raises(UploadConsentRequiredError) as caught:
+        await mx_common.toolbar_upload(
+            _UploadPage(consent),  # type: ignore[arg-type]
+            "frame.png",
+            is_upload_url=lambda url: "upload" in url,
+            read_reply=lambda _r: _coro(None),
+            timeout_s=0.01,
+            noun="image",
+            request_name="image upload",
+            reply_from="Flow image upload",
+            route="flow:upload/image",
+            timeout_hint="",
+            found_hint="",
+        )
+    assert exit_code_for(caught.value) == 46
+    assert "once per account" in (caught.value.remediation_hint or "")
+
+
+def test_the_image_upload_remediation_keeps_the_account_wide_wording() -> None:
+    from gflow_cli.api.transports._mc_upload_consent import upload_terms_remediation
+
+    assert "profile_dir" not in upload_terms_remediation("image")
+    assert "once per account" in upload_terms_remediation("image")
+    assert "accept-upload-terms" not in upload_terms_remediation("image")
+
+
+def test_the_video_remediation_names_the_owner_command_and_a_renamed_key() -> None:
+    """#1496 scenarios 1 and 9: the account owner runs the command in a terminal; if it
+    already ran on the profile, Flow moved the acceptance and that is worth a report."""
+    from gflow_cli.api.transports._mc_upload_consent import upload_terms_remediation
+
+    hint = upload_terms_remediation("video")
+    assert "account owner runs `gflow auth accept-upload-terms --profile <name>`" in hint
+    assert "in a terminal" in hint
+    assert "already run on this profile" in hint
+    assert "report it" in hint
+    assert hint.index("accept-upload-terms") < hint.index("--user-data-dir=<profile_dir>")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_lands_during_the_last_consent_probe_is_not_a_timeout() -> None:
+    import asyncio
+
+    from gflow_cli.api.transports import _mc_upload_consent as consent
+
+    reply: asyncio.Future[tuple[int, str | None]] = asyncio.get_running_loop().create_future()
+
+    class _SlowProbe:
+        def locator(self, _selector: str) -> _SlowProbe:
+            return self
+
+        async def count(self) -> int:
+            await asyncio.sleep(0.05)  # the probe outlives the budget
+            reply.set_result((200, "ok"))
+            return 0
+
+    got = await consent.await_reply_or_consent(
+        _SlowProbe(),  # type: ignore[arg-type]
+        reply,
+        timeout_s=0.01,
+        consent_before=0,
+        sent=lambda: False,
+    )
+    assert got == (200, "ok")
 
 
 @pytest.mark.asyncio
@@ -1617,10 +2180,65 @@ async def test_a_non_200_video_upload_is_exit_27_naming_the_status(tmp_path: Any
 
     with pytest.raises(MediaUploadRejectedError) as caught:
         await uv.upload_video(_UploadPage(refused), PID, clip)  # type: ignore[arg-type]
-    assert caught.value.detail == "migrated host: Flow video upload answered HTTP 413"
+    assert (
+        caught.value.detail == 'migrated host: Flow video upload answered HTTP 413 (upload="clip")'
+    )
     assert caught.value.status == 413
     assert caught.value.route == "flow:upload/video"
     assert exit_code_for(caught.value) == 27
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "next_action"),
+    [(400, "fix_input"), (429, "retry_after"), (500, "reconcile"), (503, "reconcile")],
+)
+async def test_a_video_upload_http_error_names_the_action_its_status_needs(
+    tmp_path: Any, status: int, next_action: str
+) -> None:
+    """#1917: a 5xx answered a request that carried the clip and can follow a committed
+    write, so it is reconciled; a 4xx is Flow refusing the clip, worded for a video."""
+    from gflow_cli.api.transports import _mc_upload_video as uv
+    from gflow_cli.errors import MediaUploadRejectedError
+
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00")
+
+    async def answered(page: _UploadPage) -> None:
+        await page.fire(sent=True, status=status)
+
+    with pytest.raises(MediaUploadRejectedError) as caught:
+        await uv.upload_video(_UploadPage(answered), PID, clip)  # type: ignore[arg-type]
+    err = caught.value
+    assert (err.status, err.charged, err.resolved_next_action()) == (status, "no", next_action)
+    assert exit_code_for(err) == 27
+    hint = err.remediation_hint
+    assert "image" not in hint  # never the image re-encode advice on a video
+    if next_action == "reconcile":
+        assert "check the project" in hint
+        assert "earlier clip" in hint
+    elif next_action == "fix_input":
+        assert "video" in hint
+
+
+@pytest.mark.asyncio
+async def test_a_video_upload_answered_401_is_the_signed_out_error(tmp_path: Any) -> None:
+    """#1917: a 401 is a signed-out session, not the clip: ``reauth``, no re-encode hint."""
+    from gflow_cli.api.transports import _mc_upload_video as uv
+    from gflow_cli.errors import AuthExpiredError
+
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00")
+
+    async def answered(page: _UploadPage) -> None:
+        await page.fire(sent=True, status=401)
+
+    with pytest.raises(AuthExpiredError) as caught:
+        await uv.upload_video(_UploadPage(answered), PID, clip)  # type: ignore[arg-type]
+    err = caught.value
+    assert (err.status, err.charged, err.resolved_next_action()) == (401, "no", "reauth")
+    assert "ffmpeg" not in (err.remediation_hint or "")
+    assert 'answered HTTP 401 (upload="clip")' in str(err)
 
 
 @pytest.mark.asyncio
@@ -1739,10 +2357,22 @@ async def test_a_video_reply_without_ids_is_exit_27_with_status_200(tmp_path: An
     with pytest.raises(MediaUploadRejectedError) as caught:
         await uv.upload_video(_UploadPage(incomplete), PID, clip)  # type: ignore[arg-type]
     assert caught.value.detail == (
-        "migrated host: Flow video upload answered 200 without mediaId/workflowId"
+        'migrated host: Flow video upload answered 200 without mediaId/workflowId (upload="clip")'
     )
     assert caught.value.status == 200
     assert caught.value.route == "flow:upload/video"
+    # #1914: Flow answered, so it may hold the clip; that is reconciled, not re-encoded.
+    from gflow_cli.errors import is_retryable
+
+    err = caught.value
+    outcome = (err.charged, err.resolved_next_action(), is_retryable(err))
+    assert outcome == ("no", "reconcile", False)
+    assert '(upload="clip")' in str(err)
+    assert "check the project" in err.remediation_hint
+    # The name is the user's own, so an older clip under it is not this upload (#1917).
+    assert "earlier" in err.remediation_hint
+    assert "<media id>" not in err.remediation_hint  # no flag takes an unbound clip's id
+    assert "ffmpeg" not in err.remediation_hint
 
 
 @pytest.mark.asyncio
@@ -1797,9 +2427,98 @@ async def test_every_expectation_field_reaches_both_submit_checks(
     )
 
 
+@pytest.mark.parametrize("stray", [None, "composing", "arming", "at_gate", "after_click"])
+async def test_a_stray_generation_submit_overrules_extends_no_1968(
+    driver: dict[str, Any], monkeypatch: pytest.MonkeyPatch, stray: str | None
+) -> None:
+    """Extend aborts an early extend submit; another generation submit is only watched."""
+    from gflow_cli.errors import FlowAppError
+
+    def leave(page: Any) -> None:
+        for fn in list(page.listeners.get("request", [])):
+            fn(_Request("ogiZ0b", ""))
+
+    prepared: list[bool] = []
+
+    async def prepare(_composer: Any, page: Any, **_kw: Any) -> tuple[Any, ...]:
+        if stray == "composing":
+            leave(page)
+        prepared.append(True)
+        return UPLOADED_MEDIA, UPLOADED_WF, (), None
+
+    async def observe(_composer: Any, page: Any, *, before_click: Any = None, **_kw: Any) -> Any:
+        if stray == "at_gate":
+            leave(page)
+        if before_click is not None:
+            before_click()
+        if stray == "after_click":  # gflow's own submit: the watch has stopped listening
+            leave(page)
+        raise FlowAppError("the submit button went away", charged="no")
+
+    monkeypatch.setattr(mx, "_prepare_clip_extend", prepare)
+    monkeypatch.setattr(mx.MigratedComposer, "submit_and_observe", observe)
+
+    page = _Page(_zzl0ze())
+    install = page.route
+
+    async def route(match: Any, handler: Any) -> None:
+        # Arming the submit guard: after the early-submit hold is gone, before the click.
+        if stray == "arming" and prepared:
+            leave(page)
+        await install(match, handler)
+
+    page.route = route  # type: ignore[method-assign]
+
+    with pytest.raises(FlowAppError) as info:
+        await mx.run_extend(
+            page,  # type: ignore[arg-type]
+            project_id=PID,
+            media_id=MEDIA,
+            prompt="keep going",
+            aspect="16:9",
+            poll_timeout_s=30.0,
+        )
+
+    stray_left = stray in ("composing", "arming", "at_gate")
+    assert info.value.charged == ("maybe" if stray_left else "no")
+
+
 def test_extend_expectation_is_frozen() -> None:
     from dataclasses import FrozenInstanceError
 
     expect = mx.ExtendExpectation(media_id=MEDIA, workflow_id=WF, aspect=None)
     with pytest.raises(FrozenInstanceError):
         expect.duration = 6  # type: ignore[misc]
+
+
+class _StoragePage:
+    """``page.evaluate`` against an in-memory ``localStorage``; records every call."""
+
+    def __init__(self, store: dict[str, str] | None = None) -> None:
+        self.store = dict(store or {})
+        self.calls: list[tuple[str, Any]] = []
+
+    async def evaluate(self, script: str, arg: Any = None) -> Any:
+        self.calls.append((script, arg))
+        if "setItem" in script:
+            key, value = arg
+            self.store[key] = value
+            return None
+        return self.store.get(arg)
+
+
+@pytest.mark.asyncio
+async def test_the_video_consent_key_is_read_and_written_and_never_cleared() -> None:
+    """#1496: the account owner's acceptance is the string "true" under Flow's own key.
+    The adapter touches that key only, through getItem / setItem, and never clears it."""
+    from gflow_cli.api.transports import _mc_upload_consent as consent
+
+    page = _StoragePage({"other": "x"})
+    assert await consent.read_video_consent(page) is None  # type: ignore[arg-type]
+    await consent.write_video_consent(page)  # type: ignore[arg-type]
+    assert await consent.read_video_consent(page) == "true"  # type: ignore[arg-type]
+    assert page.store == {"other": "x", consent.VIDEO_CONSENT_KEY: "true"}
+    assert consent.VIDEO_CONSENT_KEY == "flow-video-upload-consent-dismissed"
+    for script, arg in page.calls:
+        assert "removeItem" not in script and "clear" not in script
+        assert consent.VIDEO_CONSENT_KEY in (arg if isinstance(arg, list) else [arg])

@@ -13,6 +13,7 @@ See docs/superpowers/specs/2026-05-17-issue-15-auth-verification-fix-design.md
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import sqlite3
@@ -25,7 +26,7 @@ import structlog
 from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli.config import BrowserEngine, get_settings
-from gflow_cli.errors import ProfileLockedError, SecurityError
+from gflow_cli.errors import ConfigurationError, SecurityError
 from gflow_cli.profile_lease import ProfileLease
 
 from .cookies import get_chrome_cookie_snapshot
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
     from playwright.async_api import BrowserContext
 
+_FLOW_HOST = "flow.google.com"
 logger = structlog.get_logger(__name__)
 
 # The NextAuth session endpoint. Expected authenticated 200 body shape:
@@ -78,10 +80,12 @@ class FlowSessionOutcome(StrEnum):
     #: database at all), so it cannot be read (#796). Local file state, not the
     #: network — and not retried through Playwright, which would raze the file.
     COOKIE_STORE_UNREADABLE = "cookie_store_unreadable"
-    #: The headless Chrome cookie read could not run: a Playwright error from its
-    #: launch or its read (#1400). Local, not the network, and not a corrupt store:
-    #: deleting the cookie file (that outcome's last resort) would not help. A profile
-    #: something else holds is not this outcome: its ProfileLockedError propagates.
+    #: The headless Chrome read (or migrated-host fallback probe) could not run: a
+    #: Playwright error from its launch or its read (#1400, #1640). Local, not the
+    #: network, and not a corrupt store: deleting the cookie file (that outcome's
+    #: last resort) would not help. A profile held by another gflow process, or one
+    #: Chrome refuses as already in use, raises ProfileLockedError instead; a holder
+    #: that makes Chrome fail some other way still lands here.
     PROFILE_UNAVAILABLE = "profile_unavailable"
 
 
@@ -97,7 +101,7 @@ _DETAIL_BY_OUTCOME: dict[FlowSessionOutcome, str] = {
         "This profile's cookie store is corrupt or unreadable."
     ),
     FlowSessionOutcome.PROFILE_UNAVAILABLE: (
-        "The headless Chrome read of this profile's cookies could not run."
+        "The headless Chrome read of this profile's session could not run."
     ),
 }
 
@@ -313,6 +317,7 @@ async def verify_flow_session(
     try:
         from gflow_cli.browser_manager import (
             browser_proxy_kwargs,
+            configured_browser_binary,
             disable_features_args,
             ensure_profile_engine_compatible,
         )
@@ -326,11 +331,24 @@ async def verify_flow_session(
             # 'Last Version' the holder rewrites as it releases): the probe
             # must not trigger downgrade cleanup either. Inside the
             # fail-closed wrapper, so the refusal maps to VERIFICATION_ERROR.
-            ensure_profile_engine_compatible(profile_dir, channel)
+            # A configured binary is the browser that wrote the profile, so the
+            # bundled-engine compare does not apply to it (CHROME_BINARY).
+            binary = configured_browser_binary()
+            launch: dict[str, Any] = {"channel": channel}
+            if binary is not None:
+                launch = {"channel": None, "executable_path": binary}
+            # The channel that is actually launched, not the parameter's default: passing
+            # "chrome" here while launching a configured binary skipped the check.
+            await asyncio.to_thread(
+                ensure_profile_engine_compatible,
+                profile_dir,
+                launch["channel"],
+                executable_path=binary,
+            )
             async with async_playwright() as pw:
                 ctx = await pw.chromium.launch_persistent_context(
                     user_data_dir=str(profile_dir),
-                    channel=channel,
+                    **launch,
                     headless=True,
                     args=[
                         "--password-store=basic",
@@ -446,7 +464,7 @@ def has_migrated_app_session(cookies: Iterable[Mapping[str, Any]]) -> bool:
     """
     names = {(c.get("name"), c.get("domain", "")) for c in cookies}
     has_sso = any(n == "SAPISID" and "google.com" in d for n, d in names)
-    has_flow_osid = any(n in ("__Secure-OSID", "OSID") and "flow.google.com" in d for n, d in names)
+    has_flow_osid = any(n in ("__Secure-OSID", "OSID") and _FLOW_HOST in d for n, d in names)
     return has_sso and has_flow_osid
 
 
@@ -475,12 +493,13 @@ async def _verify_migrated_workspace(ctx: BrowserContext, source: str) -> FlowSe
     """Read Flow's signed-in workspace after the My Account request cannot complete.
 
     Cookie presence and HTTP 200 alone never authenticate. The real migrated app
-    must render its visible project-creation control on its own exact origin.
+    must render its visible project-creation control, or the home page's projects tab
+    that precedes it, on its own exact origin.
     No control is clicked and no login/challenge is followed.
     """
     from urllib.parse import urlsplit
 
-    from gflow_cli.api.transports.migrated_composer import NEW_PROJECT_BUTTON
+    from gflow_cli.api.transports.migrated_composer import PROJECTS_HOME_READY
 
     page = await ctx.new_page()
     try:
@@ -489,11 +508,11 @@ async def _verify_migrated_workspace(ctx: BrowserContext, source: str) -> FlowSe
         )
         if resp is None or resp.status != 200:
             return None
-        await page.locator(NEW_PROJECT_BUTTON).first.wait_for(state="visible", timeout=30_000)
+        await page.locator(PROJECTS_HOME_READY).first.wait_for(state="visible", timeout=30_000)
         landed = urlsplit(page.url)
-        if (landed.scheme, landed.netloc, landed.path) != ("https", "flow.google.com", "/"):
+        if (landed.scheme, landed.netloc, landed.path) != ("https", _FLOW_HOST, "/"):
             return None
-        if not await page.locator(NEW_PROJECT_BUTTON).first.is_visible():
+        if not await page.locator(PROJECTS_HOME_READY).first.is_visible():
             return None
         account = page.locator('a[href*="SignOutOptions"]').first
         label = await account.get_attribute("aria-label") if await account.count() else ""
@@ -539,52 +558,90 @@ async def _verify_migrated_host_fallback(
     Playwright's fixed path (``/opt/google/chrome/chrome`` on Linux), so a
     bundled-Chromium profile that generation drove fine was reported as
     GOOGLE_SESSION_ONLY. On the bundled path the #477 engine-downgrade guard
-    runs first; a refusal is a probe that cannot run and maps to None.
+    runs first; a non-Playwright refusal returns None, while a held profile raises
+    ``ProfileLockedError`` and a Playwright launch/probe failure yields
+    ``PROFILE_UNAVAILABLE`` so a valid session is not misreported as signed out
+    (#1640).
     """
     from gflow_cli.browser_manager import (
         browser_proxy_kwargs,
-        channel_for_profile,
         disable_features_args,
         ensure_profile_engine_compatible,
+        launch_browser_identity,
+        profile_in_use_error,
     )
 
     from .strategies import async_playwright
 
     try:
-        channel = channel_for_profile(profile_dir)
-        ensure_profile_engine_compatible(profile_dir, channel)
-        async with async_playwright() as pw:
-            ctx = await pw.chromium.launch_persistent_context(
-                user_data_dir=str(profile_dir),
-                channel=channel,
-                headless=True,
-                # Same flags as renew.py: the workspace read below visits Flow itself.
-                ignore_default_args=["--enable-automation", "--no-sandbox"],
-                args=[
-                    "--password-store=basic",
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-dev-shm-usage",
-                    *disable_features_args(BrowserEngine.PLAYWRIGHT),
-                ],
-                **browser_proxy_kwargs(get_settings().browser_proxy),
+        async with ProfileLease(profile_dir):
+            identity = launch_browser_identity(profile_dir)
+            await asyncio.to_thread(
+                ensure_profile_engine_compatible,
+                profile_dir,
+                identity.get("channel"),
+                executable_path=identity.get("executable_path"),
             )
-            try:
-                if not has_migrated_app_session(await ctx.cookies()):
-                    return None
+            async with async_playwright() as pw:
                 try:
-                    resp = await ctx.request.get(_MYACCOUNT_URL, timeout=_MIGRATED_PROBE_TIMEOUT_MS)
-                    page_body = await resp.text()
-                    final_url = str(resp.url)
+                    ctx = await pw.chromium.launch_persistent_context(
+                        user_data_dir=str(profile_dir),
+                        **identity,
+                        headless=True,
+                        # Same flags as renew.py: the workspace read below visits Flow itself.
+                        ignore_default_args=["--enable-automation", "--no-sandbox"],
+                        args=[
+                            "--password-store=basic",
+                            "--disable-blink-features=AutomationControlled",
+                            "--disable-dev-shm-usage",
+                            *disable_features_args(BrowserEngine.PLAYWRIGHT),
+                        ],
+                        **browser_proxy_kwargs(get_settings().browser_proxy),
+                    )
                 except Exception as exc:
-                    logger.warning(
-                        "auth_myaccount_probe_unavailable", source=source, error=type(exc).__name__
-                    )
-                    await ctx.add_init_script(
-                        "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})",
-                    )
-                    return await _verify_migrated_workspace(ctx, source)
-            finally:
-                await ctx.close()
+                    if (in_use := profile_in_use_error(exc, profile_dir)) is not None:
+                        raise in_use from exc
+                    raise
+                try:
+                    if not has_migrated_app_session(await ctx.cookies()):
+                        return None
+                    try:
+                        resp = await ctx.request.get(
+                            _MYACCOUNT_URL, timeout=_MIGRATED_PROBE_TIMEOUT_MS
+                        )
+                        page_body = await resp.text()
+                        final_url = str(resp.url)
+                    except Exception as exc:
+                        logger.warning(
+                            "auth_myaccount_probe_unavailable",
+                            source=source,
+                            error=type(exc).__name__,
+                        )
+                        await ctx.add_init_script(
+                            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})",
+                        )
+                        workspace = await _verify_migrated_workspace(ctx, source)
+                        if workspace is not None and workspace.authenticated:
+                            from gflow_cli.profile_store import write_observed_host
+
+                            write_observed_host(profile_dir, _FLOW_HOST)
+                        return workspace
+                finally:
+                    # A close that fails after a good probe must not turn it into a failure.
+                    with contextlib.suppress(PlaywrightError):
+                        await ctx.close()
+    except ConfigurationError:
+        raise
+    except PlaywrightError as exc:
+        logger.warning(
+            "auth_migrated_fallback_probe_error", source=source, error=type(exc).__name__
+        )
+        return FlowSessionStatus(
+            outcome=FlowSessionOutcome.PROFILE_UNAVAILABLE,
+            user_email=None,
+            source=source,
+            cause=type(exc).__name__,
+        )
     except Exception as exc:
         logger.warning(
             "auth_migrated_fallback_probe_error", source=source, error=type(exc).__name__
@@ -622,6 +679,28 @@ async def _verify_migrated_host_fallback(
         user_email=email,
         source=source,
     )
+
+
+async def _maybe_migrated_fallback(
+    profile_dir: Path, result: FlowSessionStatus, source: str
+) -> FlowSessionStatus:
+    if result.outcome is not FlowSessionOutcome.GOOGLE_SESSION_ONLY:
+        return result
+    # ai4u delta (2026-09-12): migrated-host fallback — see
+    # _verify_migrated_host_fallback docstring. Fail-closed.
+    fallback = await _verify_migrated_host_fallback(profile_dir, source)
+    if fallback is None:
+        return result
+    if fallback.authenticated:
+        logger.info(
+            "auth_migrated_host_fallback_authenticated",
+            source=source,
+            detail=(
+                "labs NextAuth absent; flow.google.com session "
+                "confirmed by the myaccount/workspace probe"
+            ),
+        )
+    return fallback
 
 
 async def verify_flow_profile(
@@ -678,7 +757,7 @@ async def verify_flow_profile(
     # #1400: another gflow process leases the profile, or a Chrome window holds it.
     # Each raise site wrote its own remediation (the lease's owner and wait setting, or
     # the Chrome window), so the typed error reaches the caller unchanged.
-    except ProfileLockedError:
+    except ConfigurationError:
         raise
 
     # #1400: the headless cookie read could not run. Inside this `try` only that read
@@ -717,15 +796,4 @@ async def verify_flow_profile(
             source=source,
             status_code=status_code,
         )
-    if result.outcome is FlowSessionOutcome.GOOGLE_SESSION_ONLY:
-        # ai4u delta (2026-09-12): migrated-host fallback — see
-        # _verify_migrated_host_fallback docstring. Fail-closed.
-        fallback = await _verify_migrated_host_fallback(profile_dir, source)
-        if fallback is not None:
-            logger.warning(
-                "auth_migrated_host_fallback_authenticated",
-                source=source,
-                detail="labs NextAuth absent; flow.google.com OSID session + SSO cookies present",
-            )
-            return fallback
-    return result
+    return await _maybe_migrated_fallback(profile_dir, result, source)

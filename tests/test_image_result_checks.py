@@ -12,7 +12,7 @@ import pytest
 from rich.console import Console
 
 from gflow_cli import image_batch, json_output
-from gflow_cli.api.dto import GeneratedImage
+from gflow_cli.api.dto import GeneratedImage, ProjectInfo
 from gflow_cli.api.image import (
     Aspect,
     GenerateImageRequest,
@@ -142,6 +142,10 @@ def test_only_the_saved_prefix_of_a_partial_result_is_checked(tmp_path: Path) ->
         ),
         ({"type": "echoed_reference"}, "byte-identical to a reference image"),
         ({"type": "tiny_file", "bytes": 12}, "only 12 bytes"),
+        (
+            ProjectInfo("p", "Flow default", title_unconfirmed=True).title_warnings()[0],
+            "Flow did not confirm the requested title; the project is saved as 'Flow default'.",
+        ),
     ],
 )
 def test_each_warning_has_a_console_line(warning: dict[str, Any], text: str) -> None:
@@ -304,11 +308,20 @@ def test_mcp_generate_image_reports_the_checks(
 @pytest.mark.parametrize(
     ("aspect", "size", "warned"),
     [
-        (Aspect.PORTRAIT_THREE_FOUR, (896, 1280), False),  # 6.7 % off 3:4: an unmeasured size
+        (Aspect.LANDSCAPE, (1376, 768), False),  # 0.8 % off 16:9: known Flow size
+        (Aspect.SQUARE, (1050, 1000), False),  # exact +5 % boundary: within tolerance
+        (Aspect.SQUARE, (950, 1000), False),  # exact -5 % boundary: within tolerance
+        (Aspect.SQUARE, (1051, 1000), True),  # 5.1 % off 1:1: just over tolerance
+        (Aspect.SQUARE, (949, 1000), True),  # -5.1 % off 1:1: just over tolerance
+        (Aspect.PORTRAIT_FOUR_FIVE, (896, 1152), False),  # 2.8 % off 4:5: within 5 %
+        (Aspect.PORTRAIT_FOUR_FIVE, (896, 1200), True),  # 3:4 for a 4:5 request (~6.7 % off)
+        (Aspect.PORTRAIT_THREE_FOUR, (1080, 1350), True),  # 4:5 for a 3:4 request (~6.7 % off)
+        (Aspect.LANDSCAPE_FIVE_FOUR, (1200, 896), True),  # 4:3 for a 5:4 request (~7.1 % off)
+        (Aspect.LANDSCAPE_FOUR_THREE, (1250, 1000), True),  # 5:4 for a 4:3 request (~6.25 % off)
         (Aspect.LANDSCAPE, (1024, 768), True),  # a 4:3 file for 16:9 is 25 % off
     ],
 )
-def test_the_tolerance_is_ten_percent(
+def test_the_tolerance_is_five_percent(
     tmp_path: Path, aspect: Aspect, size: tuple[int, int], warned: bool
 ) -> None:
     req = GenerateImageRequest(prompt="x", aspect=aspect)

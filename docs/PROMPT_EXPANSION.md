@@ -36,7 +36,7 @@ Without `GFLOW_CLI_LLM_API_KEY` (or `GFLOW_CLI_LLM_BASE_URL`) the tool leaves yo
 |---|---|---|
 | **Tool spec** | `tools/builtin/creative-director.toml` | Single source of truth — name, version, the formula instruction, banned keywords, and the style libraries. |
 | **System instruction** | built at runtime | `system_template` + the selected style's vocabulary + a single `User prompt:` marker. |
-| **Style / domain mode** | `[[config.domains]]` | A named vocabulary library (camera/lens/lighting refs) injected into the instruction. 9 image + 6 video. |
+| **Style / domain mode** | `[[config.domains]]` | A named vocabulary library (camera/lens/lighting refs) injected into the instruction. 13 image + 6 video. |
 | **Expansion** | `ExpansionResult(original, expanded, was_expanded)` | The result; `expanded == original` when nothing changed. |
 | **Provenance** | `AppliedTool(name, version, model, config_hash, params)` | Recorded in history when a tool rewrote a prompt. |
 
@@ -59,6 +59,13 @@ user's original intent and named subjects intact:
 3. **Location / Context** — environment, time of day, atmospheric conditions.
 4. **Composition** — camera perspective, framing, spatial relationship (e.g. "intimate close-up
    from slightly below eye level, shallow depth of field").
+   **4b. Camera (video targets only)** — a separate contract that must be stated in the prose:
+   camera position (where it stands or flies), angle, framing, lens, movement with its speed
+   and direction (or "locked off"), and focus. Generation commands name the target medium to
+   the model, and an image target states no movement; `gflow tools run` has no target, so the
+   contract applies when the prompt itself is for a video clip or shot. A video prompt never
+   leaves the camera position or movement unstated; Composition keeps the arrangement inside the frame. Camera is a
+   sub-section of component 4, so the formula stays five components.
 5. **Style (lighting included)** — visual register, medium, and lighting **combined**; references
    real cameras, film stock, photographers, publications, or art movements. Lighting is a
    sub-element of Style, **not** a sixth component.
@@ -79,7 +86,7 @@ image styles apply to image commands, video styles to video commands (see
 [TOOLS.md §4](TOOLS.md#4-category-gating)). `product` and `abstract` exist in **both** categories
 with different vocabularies.
 
-### Image styles (9)
+### Image styles (13)
 
 | Style | Flavor of vocabulary |
 |---|---|
@@ -92,6 +99,10 @@ with different vocabularies.
 | `landscape` | Depth layers, atmospherics, blue/golden/magic hour, weather. |
 | `infographic` | Modular layout, data-viz types, exact-text quoting, accessible palette. |
 | `abstract` | Fractals/voronoi, fluid/ink textures, color harmonies, generative styles. |
+| `poster` | Commercial posters, magazine covers, thumbnails with exact quoted text and focal negative space. |
+| `diorama` | 45° isometric cutaways, tilt-shift miniatures, blind-box vinyl/resin materials, practical lighting. |
+| `character-sheet` | Multi-panel turnarounds & expression grids with locked silhouette/palette consistency. |
+| `mockup` | Device screen replacements, flat-lays, and packaging with sharp quoted UI copy. |
 
 ### Video styles (6)
 
@@ -137,12 +148,15 @@ prompt the tool left unchanged is never altered.
 
 The `PromptExpander` ([`expander.py`](../src/gflow_cli/tools/expander.py)) is
 stdlib-only (`urllib`) and bounded. `expand()` returns the original prompt with
-`was_expanded=False` — never raising — in every degraded case:
+`was_expanded=False` in every degraded case. Generation `--tool` calls warn and continue;
+`gflow tools run` returns a typed error on this result:
 
 - Neither `GFLOW_CLI_LLM_API_KEY` nor `GFLOW_CLI_LLM_BASE_URL` is set.
 - `GFLOW_CLI_LLM_BASE_URL` is wrong (bad host, missing `/v1`).
 - `GFLOW_CLI_LLM_MODEL` names a model the endpoint does not serve.
 - Any HTTP error, network failure, timeout, or malformed JSON.
+- A reply cut off at the model's output token limit (`finish_reason: length` or `max_tokens`, e.g.
+  when a reasoning model spends `max_tokens` on thinking tokens).
 - An empty, whitespace-only, or quote-only model response.
 
 Retryable statuses (`429, 500, 502, 503, 504`) are retried with exponential backoff (default 3
@@ -220,7 +234,7 @@ functionally with `creative-director`, but they are **different surfaces**:
 | API call | None (no Gemini call; the client model does the work). | Calls Gemini via `PromptExpander`. |
 | Input | 5 structured slots (`subject`, `action`, `setting`, `camera`, `lighting`). | A single free-text prompt + optional `style`. |
 | Banned-keyword stripping | No. | Yes (13 terms). |
-| Domain styles | No. | Yes (15). |
+| Domain styles | No. | Yes (19). |
 | Provenance | No. | Yes (`expanded_prompt` + `metadata_json.tool`). |
 | Formula | Treats lighting as a 5th separate component. | Folds lighting into the Style component. |
 

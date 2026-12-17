@@ -18,17 +18,19 @@ import json
 import traceback
 from typing import TYPE_CHECKING, Any, Literal
 
+from gflow_cli.error_docs import cli_docs_pointer
 from gflow_cli.errors import GFlowError, is_retryable, legacy_exit_code_for, outcome_members
 
 # Re-exported: command modules emitting their own --json payload exit with the same code.
 from gflow_cli.errors import exit_code_for as exit_code_for
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from gflow_cli.api.dto import GeneratedImage
     from gflow_cli.api.video import EditVideoRequest, GenerateVideoRequest, VideoResult
-    from gflow_cli.errors import NextAction
+    from gflow_cli.errors import Charged, NextAction
     from gflow_cli.services.doctor import DoctorReport
 
 
@@ -73,6 +75,8 @@ def error_payload(exc: GFlowError) -> dict[str, Any]:
         "exit_code_legacy": legacy_exit_code_for(exc),
         "retryable": is_retryable(exc),
     }
+    if exc.result_warnings:  # #1804: e.g. the project it made before failing kept no title
+        error["warnings"] = exc.result_warnings
     ref = exc.incident_ref
     if ref is not None and ref.path is not None:
         # Local CLI surface only: enrich the remote-safe {id, capture_status}
@@ -110,16 +114,19 @@ def preflight_payload(
 
     ``kind`` is ``no-profile`` (no profile, or no saved session for it),
     ``no-default-profile`` or ``bad-parameter`` (a usage error raised by the command).
-    ``title`` and ``extra`` members follow the MCP envelope for the same failure.
+    ``title`` and ``extra`` members follow the MCP envelope for the same failure, such as
+    the ``errors`` list of ``{field, rule, limit}`` a refused title or name carries (#1808).
     """
     default_title, next_action = _PREFLIGHT_KINDS[kind]
+    problem_type = f"https://gflow-cli.dev/errors/{kind}"
     return {
         "status": "fail",
         "error": {
-            "type": f"https://gflow-cli.dev/errors/{kind}",
+            "type": problem_type,
             "title": title or default_title,
             "detail": detail,
             **outcome_members("no", next_action),
+            "docs": cli_docs_pointer(problem_type),
             "class": cls,
             "exit_code": exit_code,
             "exit_code_legacy": exit_code,
@@ -129,7 +136,11 @@ def preflight_payload(
 
 
 def unexpected_payload(
-    debug: BaseException | None = None, *, incident_ref: Any = None
+    debug: BaseException | None = None,
+    *,
+    incident_ref: Any = None,
+    warnings: list[dict[str, str]] | None = None,
+    charged: Charged = "maybe",
 ) -> dict[str, Any]:
     """Privacy-safe payload for a non-:class:`GFlowError`, by default.
 
@@ -139,17 +150,20 @@ def unexpected_payload(
     which case ``detail``/``traceback`` carry the real exception. Always exit
     code 1. ``incident_ref`` (an ``IncidentRef``, when capture staged a bundle
     for the unexpected exception) surfaces the local bundle path — without it
-    the evidence would be written and never found.
+    the evidence would be written and never found. ``warnings`` (#1820) are the
+    command's result warnings, e.g. a project title Flow did not keep. ``charged``
+    defaults to ``"maybe"`` and is ``"no"`` when a pre-submit or free-read region
+    proved nothing was submitted (#1968); ``next_action`` stays ``"none"`` and
+    ``retryable`` stays ``False``.
     """
     error: dict[str, Any] = {
         "class": "UnexpectedError",
         "title": "Unexpected error",
         "exit_code": 1,
         "exit_code_legacy": 1,
-        "retryable": False,
-        # #1201: an unclassified failure proves nothing about billing.
-        "charged": "maybe",
-        "next_action": "none",
+        "docs": cli_docs_pointer("https://gflow-cli.dev/errors/unknown"),
+        # #1201/#1968: "no" when a pre-submit or free-read region proved nothing left.
+        **outcome_members(charged, "none"),
     }
     if debug is not None:
         error["detail"] = str(debug)
@@ -161,6 +175,8 @@ def unexpected_payload(
             "path": str(incident_ref.path),
             "artifacts": list(incident_ref.artifacts),
         }
+    if warnings:
+        error["warnings"] = warnings
     return {"status": "fail", "error": error}
 
 
@@ -252,9 +268,16 @@ def _path_fields(result: GeneratedImage | VideoResult) -> dict[str, Any]:
 
 
 def _clip_payload(
-    command: str, result: VideoResult, request_block: dict[str, Any], **ids: Any
+    command: str,
+    result: VideoResult,
+    request_block: dict[str, Any],
+    warnings: list[dict[str, Any]] | None = None,
+    **ids: Any,
 ) -> dict[str, Any]:
-    """The result fields every one-clip video command shares, plus its ``request`` block."""
+    """The result fields every one-clip video command shares, plus its ``request`` block.
+
+    ``warnings`` (#1804, e.g. a project Flow saved under another title) adds the key only
+    when there is something to say, as ``image_result`` does."""
     st = result.status
     payload: dict[str, Any] = {
         "status": "ok" if st.succeeded else "fail",
@@ -271,6 +294,8 @@ def _clip_payload(
     }
     if result.quoted_credits is not None:
         payload["quoted_credits"] = result.quoted_credits
+    if warnings:
+        payload["warnings"] = warnings
     if not st.succeeded:
         # #1201: Flow took the submit, so the clip's outcome needs settling (#1159).
         payload.update(charged="maybe", next_action="reconcile")
@@ -284,6 +309,7 @@ def video_result(
     command: str,
     request: GenerateVideoRequest,
     result: VideoResult,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Complete result for a ``video t2v`` / ``i2v`` / ``r2v`` run.
 
@@ -307,7 +333,80 @@ def video_result(
             "count": request.count,
             "seed": request.seed,
         },
+        warnings,
     )
+
+
+def _variant_outcome(item: VideoResult) -> str:
+    if item.status.succeeded and item.download_error is None:
+        return "succeeded"
+    if not item.status.is_terminal and item.download_error is None:
+        return "unknown"
+    return "failed"
+
+
+def edit_variant_item(index: int, item: VideoResult) -> dict[str, Any]:
+    """One ``results[]`` entry of a multi-clip edit."""
+    st = item.status
+    delivered = st.succeeded and item.download_error is None
+    entry: dict[str, Any] = {
+        "index": index,
+        "media_id": st.media_id,
+        "workflow_id": item.workflow_id,
+        "generation_status": st.status,
+        "succeeded": delivered,
+        "outcome": _variant_outcome(item),
+        "local_path": str(item.local_path) if item.local_path is not None else None,
+        "failure_reasons": list(st.failure_reasons),
+        "error_message": st.error_message,
+    }
+    if item.download_error is not None:
+        entry["download_error"] = item.download_error
+    return entry
+
+
+def _add_variant_summary(
+    payload: dict[str, Any], count: int, variants: Sequence[VideoResult]
+) -> None:
+    """Add the per-clip results and the partial or failed verdict of a multi-clip edit."""
+    items = [edit_variant_item(i, v) for i, v in enumerate(variants, 1)]
+    requested = max(count, len(variants))
+    succ = [v for v in variants if v.status.succeeded and v.download_error is None]
+    pending = [v for v in variants if not v.status.is_terminal and v.download_error is None]
+    failed = [v for v in variants if v not in succ and v not in pending]
+    missing_ids = [v.status.media_id for v in variants if v not in succ and v.status.media_id]
+    if not succ:
+        payload["status"] = "fail"
+        payload["succeeded"] = False
+        payload.update(
+            charged="yes" if any(v.status.succeeded for v in variants) else "maybe",
+            next_action="reconcile",
+            retryable=False,
+        )
+        if missing_ids:
+            payload["missing_media_ids"] = missing_ids
+    elif len(succ) < requested:
+        payload.update(
+            partial=True,
+            requested=requested,
+            returned=len(succ),
+            missing_media_ids=missing_ids,
+            charged="yes",
+            next_action="reconcile",
+            retryable=False,
+        )
+    payload.update(
+        {
+            "requested": requested,
+            "returned": len(succ),
+            "failed_count": len(failed),
+            "local_paths": [str(v.local_path) for v in succ if v.local_path is not None],
+            "media_ids": [v.status.media_id for v in succ if v.status.media_id],
+            "results": items,
+        }
+    )
+    if pending:
+        payload["pending_count"] = len(pending)
 
 
 def edit_video_result(
@@ -315,23 +414,31 @@ def edit_video_result(
     command: str,
     request: EditVideoRequest,
     result: VideoResult,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Complete result for a ``video edit`` run (the video shape plus project and workflow)."""
-    return _clip_payload(
+    request_block: dict[str, Any] = {
+        "source_video": str(request.source_video) if request.source_video is not None else None,
+        "source_media_id": request.source_media_id,
+        "model": request.model.value,
+        "mode": "edit",
+        "aspect": request.aspect.value if request.aspect is not None else None,
+        "resolution": request.resolution,
+        "reference_count": len(request.reference_images),
+    }
+    if request.count > 1 or result.variants:
+        request_block["count"] = request.count
+    payload = _clip_payload(
         command,
         result,
-        {
-            "source_video": str(request.source_video) if request.source_video is not None else None,
-            "source_media_id": request.source_media_id,
-            "model": request.model.value,
-            "mode": "edit",
-            "aspect": request.aspect.value if request.aspect is not None else None,
-            "resolution": request.resolution,
-            "reference_count": len(request.reference_images),
-        },
+        request_block,
+        warnings,
         project_id=result.project_id,
         workflow_id=result.workflow_id,
     )
+    if result.variants:
+        _add_variant_summary(payload, request.count, result.variants)
+    return payload
 
 
 def upscale_result(
@@ -341,11 +448,12 @@ def upscale_result(
     scale: str,
     target: Any,
     route: str,
-    visibility: str,
+    visibility: str | None,
 ) -> dict[str, Any]:
     """The result of ``image upscale`` / ``video upscale``, shared by ``--json`` and MCP.
 
-    ``route`` is the route taken (``direct`` or ``ui``); ``bytes`` is 0 for a cloud target.
+    ``route`` is the route taken (``direct`` or ``ui``); ``visibility`` is the browser's launch
+    mode, ``None`` when no browser ran; ``bytes`` is 0 for a cloud target.
     """
     from pathlib import Path
 
