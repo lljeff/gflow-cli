@@ -11,6 +11,7 @@ from gflow_cli.api.submit_policy import (
     has_generation_record,
     model_access_refusal,
 )
+from gflow_cli.api.transports._mc_common import DIRECT_COMMAND_SUBMIT_RPC
 from gflow_cli.api.transports.batchexecute import UNUSUAL_ACTIVITY_REASON, rpc_errors
 from gflow_cli.errors import (
     CONTENT_SAFETY_REASONS,
@@ -18,6 +19,7 @@ from gflow_cli.errors import (
     ModelAccessDeniedError,
     ModelQuotaReachedError,
     WafRejectionError,
+    content_safety_remediation,
     model_quota_reason,
 )
 
@@ -34,7 +36,7 @@ def _unusual_activity_submit(
     except (ContentPolicyError, ModelQuotaReachedError, ModelAccessDeniedError) as exc:
         # A typed refusal beside the unusual-activity reason is more specific.
         return exc
-    billed = not isinstance(outcome, RefusedNotBilled)
+    billed = rpcid == DIRECT_COMMAND_SUBMIT_RPC or not isinstance(outcome, RefusedNotBilled)
     return unusual_activity_refusal(
         f"Flow refused the submit: {UNUSUAL_ACTIVITY_REASON} (gRPC {code})",
         route=route,
@@ -75,11 +77,13 @@ def _submit_refusal(  # pyright: ignore[reportUnusedFunction] - the submit paths
         denied = model_access_refusal([err])
         if denied is not None and not exempt:
             return denied
-        # Same reason set the REST path maps to ContentPolicyError. Not yet observed on
-        # this host; the class default (exit 5, not retryable) is the REST path's answer.
+        # Same reason set the REST path maps to ContentPolicyError (exit 5, not retryable).
+        # Only the IP-filter reason is observed on this host so far (#2215).
         safety = next((r for r in err.reasons if r in CONTENT_SAFETY_REASONS), None)
         if safety is not None:
             return ContentPolicyError(
-                detail=f"Flow refused the submit: {safety} (gRPC {err.code})", route=route
+                detail=f"Flow refused the submit: {safety} (gRPC {err.code})",
+                route=route,
+                remediation_hint=content_safety_remediation(safety),
             )
     return None

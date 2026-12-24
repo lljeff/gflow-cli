@@ -24,9 +24,11 @@ imported directly from :mod:`gflow_cli.observability` (no submodules).
 from __future__ import annotations
 
 import hashlib
+import io
+import os
 import sys
 import traceback
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 import structlog
 
@@ -34,6 +36,7 @@ from gflow_cli.config import LogFormat, LogLevel
 from gflow_cli.errors import ContentPolicyError, GFlowError, WireFormatError
 
 if TYPE_CHECKING:
+    from _typeshed import ReadableBuffer
     from structlog.types import FilteringBoundLogger
 
 # Numeric stdlib-logging level constants, mirrored here so observability.py and
@@ -54,8 +57,66 @@ __all__ = [
     "configure_logging",
     "emit_error_event",
     "emit_unhandled_event",
+    "is_terminal",
     "resolves_to_json",
+    "tolerate_a_dead_stderr",
 ]
+
+
+def is_terminal(stream: TextIO | None) -> bool:
+    """A closed stream, or the Windows ``NUL`` device (``isatty()`` is True for it), is not one."""
+    if stream is None:
+        return False
+    try:
+        if not stream.isatty():
+            return False
+        if sys.platform != "win32":
+            return True
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(stream.fileno())  # pyright: ignore[reportAttributeAccessIssue]
+        mode = ctypes.c_uint32()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))  # pyright: ignore[reportAttributeAccessIssue]
+    except (OSError, ValueError):
+        return False
+
+
+class _DroppableStderr(io.FileIO):
+    """The stderr descriptor of a process whose host may stop reading it."""
+
+    def isatty(self) -> bool:
+        # Never wraps a terminal, but Windows reports the null device below as one.
+        return False
+
+    def write(self, data: ReadableBuffer, /) -> int:
+        try:
+            return super().write(data)
+        except OSError:
+            # Repoint the descriptor, not only this object: child processes and holders of
+            # the original stream write to it too.
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, self.fileno())
+            os.close(devnull)
+            return super().write(data)
+
+
+def tolerate_a_dead_stderr() -> None:
+    """Discard stderr output from the first write that fails; until then change nothing.
+
+    Call it before :func:`configure_logging`, which keeps the stream it finds.
+    """
+    stream = sys.stderr
+    # Only the process's own pipe or file: a console cannot lose its reader, and a stream
+    # that a caller put in place stays.
+    if stream is None or stream is not sys.__stderr__ or stream.isatty():
+        return
+    sys.stderr = io.TextIOWrapper(
+        io.BufferedWriter(_DroppableStderr(stream.fileno(), "w", closefd=False)),
+        encoding=stream.encoding,
+        errors=stream.errors,
+        line_buffering=True,
+    )
 
 
 def resolves_to_json(fmt: LogFormat) -> bool:
@@ -142,9 +203,9 @@ def emit_error_event(
 
     * :class:`ContentPolicyError` → ``upstream_status``. Flow returns
       HTTP 200 with empty ``media[]`` for content rejections, or HTTP 400
-      with a content-safety reason (``PUBLIC_ERROR_UNSAFE_GENERATION`` et
-      al.). RFC 9457 forbids a 2xx ``status`` on a Problem Details payload,
-      so we surface the literal upstream status only as an event extension.
+      with a content-safety reason (``PUBLIC_ERROR_UNSAFE_GENERATION``,
+      ``PUBLIC_ERROR_IMAGE_OUTPUT_IP_FILTER`` et al.). RFC 9457 forbids a 2xx ``status`` on a
+      Problem Details payload, so we surface the literal upstream status only as an event extension.
     * :class:`WireFormatError` → ``discovery`` payload (``route_name``,
       ``http_status``, ``content_type``, ``top_level_keys``, ...). Lets
       ``grep error_class=WireFormatError`` reveal what was unexpected.

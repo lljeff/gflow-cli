@@ -7,9 +7,14 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli.api.image_upscale import TargetResolution
-from gflow_cli.api.transports.migrated_upscale import menu_token_pattern, upscale_image_migrated
+from gflow_cli.api.transports.migrated_upscale import (
+    IMAGE_UPSCALE_WRONG_SIZE,
+    menu_token_pattern,
+    upscale_image_migrated,
+)
 from gflow_cli.errors import (
     TransportTimeoutError,
     UiSelectorDriftError,
@@ -17,18 +22,21 @@ from gflow_cli.errors import (
     WafRejectionError,
     WireFormatError,
 )
-from tests.api._upscale_fakes import BATCHEXECUTE_URL, FakeItem, emit_response, fake_page
+from tests.api._upscale_fakes import (
+    BATCHEXECUTE_URL,
+    FakeItem,
+    emit_response,
+    fake_page,
+    png_bytes,
+)
+from tests.api._upscale_fakes import sprcad_body as _make_sprcad_body
 
 _PROJECT_ID = "00000000-0000-4000-8000-000000000001"
 _MEDIA_ID = "00000000-0000-4000-8000-000000000002"
-_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+_PROJECT = f"https://flow.google.com/project/{_PROJECT_ID}"
+_EDITOR = f"{_PROJECT}/edit/{_MEDIA_ID}"
+_PNG_BYTES = png_bytes(2048, 2048)
 _PNG_B64 = base64.b64encode(_PNG_BYTES).decode("ascii")
-
-
-def _make_sprcad_body(b64_data: str) -> str:
-    inner = json.dumps([["metadata"], b64_data])
-    row = json.dumps([["wrb.fr", "SPrCad", inner]])
-    return ")]}'\n\n1234\n" + row
 
 
 def _make_sprcad_error_body() -> str:
@@ -75,6 +83,65 @@ def test_menu_token_pattern_matches_whole_token(token: str, text: str, matches: 
     assert bool(menu_token_pattern(token).search(text)) is matches
 
 
+async def test_editor_can_upscale_an_image_absent_from_the_grid() -> None:
+    item, holder = _replying_item("2K", _make_sprcad_body(_PNG_B64))
+    page = fake_page([item], tile=False)
+    holder.append(page)
+    page.url = _EDITOR + "?view=detail#image"
+
+    assert await _run(page) == _PNG_BYTES
+    assert [c.args[0] for c in page.goto.await_args_list] == [_EDITOR]
+    page.reload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["redirect", "navigation", "missing_button", "wrong_media"])
+async def test_only_pre_submit_editor_failures_use_the_grid(failure: str) -> None:
+    item, holder = _replying_item("2K", _make_sprcad_body(_PNG_B64))
+    page = fake_page([item])
+    holder.append(page)
+
+    async def navigate(url: str, **_: object) -> None:
+        page.url = url
+        if url == _EDITOR:
+            if failure == "navigation":
+                raise PlaywrightError("navigation interrupted")
+            if failure == "redirect":
+                page.url = _PROJECT
+            if failure == "missing_button":
+                page.locator.side_effect = fake_page([], download=False).locator.side_effect
+        else:
+            page.locator.side_effect = fake_page([item]).locator.side_effect
+
+    async def settling(_ms: int) -> None:
+        if failure == "wrong_media" and page.url == _EDITOR:
+            page.url += "0"
+
+    page.goto.side_effect = navigate
+    page.wait_for_timeout.side_effect = settling
+    assert await _run(page) == _PNG_BYTES
+    assert [c.args[0] for c in page.goto.await_args_list] == [_EDITOR, _PROJECT]
+
+
+async def test_editor_disabled_item_does_not_retry_on_the_grid() -> None:
+    item = FakeItem("8K", disabled=True)
+    page = fake_page([item], tile=False)
+    page.url = _EDITOR
+    with pytest.raises(UpscaleUnavailableError):
+        await _run(page, TargetResolution.RES_8K)
+    assert not item.clicked
+    page.goto.assert_awaited_once()
+
+
+async def test_editor_does_not_fall_back_after_the_export_click() -> None:
+    item = FakeItem("4K")
+    page = fake_page([item], tile=False)
+    page.url = _EDITOR
+    with pytest.raises(TransportTimeoutError):
+        await _run(page, TargetResolution.RES_4K, timeout_s=0)
+    assert item.clicked
+    page.goto.assert_awaited_once()
+
+
 async def test_migrated_upscale_2k_happy_path() -> None:
     item_2k, holder = _replying_item("2K", _make_sprcad_body(_PNG_B64))
     page = fake_page([FakeItem("1K"), item_2k, FakeItem("4K", disabled=True)])
@@ -101,6 +168,13 @@ async def test_migrated_upscale_4k_disabled_raises_unavailable() -> None:
 
     with pytest.raises(UpscaleUnavailableError, match="4K upscale requires a Flow Ultra"):
         await _run(page, TargetResolution.RES_4K)
+
+
+async def test_migrated_upscale_8k_disabled_raises_unavailable() -> None:
+    page = fake_page([FakeItem("2K"), FakeItem("4K"), FakeItem("8K", disabled=True)])
+
+    with pytest.raises(UpscaleUnavailableError, match="8K upscale requires a Flow Ultra"):
+        await _run(page, TargetResolution.RES_8K)
 
 
 async def test_migrated_upscale_scale_flow_does_not_list_is_unavailable() -> None:
@@ -169,6 +243,7 @@ async def test_migrated_upscale_rpc_error_raises_wireformat() -> None:
     [
         (TargetResolution.RES_2K, "2K", "no", "wait"),
         (TargetResolution.RES_4K, "4K", "maybe", "reconcile"),
+        (TargetResolution.RES_8K, "8K", "maybe", "reconcile"),
     ],
 )
 # The menu click sends SPrCad or, since 2026-12-12, LcEY2c (#559).
@@ -280,6 +355,7 @@ async def test_migrated_upscale_closes_the_promo_over_the_menu() -> None:
     [
         (TargetResolution.RES_2K, "2K", "no", "retry"),
         (TargetResolution.RES_4K, "4K", "maybe", "reconcile"),
+        (TargetResolution.RES_8K, "8K", "maybe", "reconcile"),
     ],
 )
 async def test_image_upscale_timeout_outcome_follows_the_scale(
@@ -314,3 +390,72 @@ async def test_an_unresponsive_image_download_button_is_drift_not_an_unexpected_
     with pytest.raises(UiSelectorDriftError, match="download button .* did not respond") as exc:
         await _run(page)
     assert exc.value.charged == "no"
+
+
+# --- the minimum long edge per scale on the download menu route (#2130) -------------
+
+
+@pytest.mark.parametrize(
+    ("resolution", "label", "floor", "charged", "next_action"),
+    [
+        (TargetResolution.RES_2K, "2K", 2000, "no", "retry"),
+        (TargetResolution.RES_4K, "4K", 3000, "maybe", "reconcile"),
+        (TargetResolution.RES_8K, "8K", 6000, "maybe", "reconcile"),
+    ],
+)
+async def test_migrated_upscale_rejects_an_image_below_the_scale_floor(
+    resolution: TargetResolution,
+    label: str,
+    floor: int,
+    charged: str,
+    next_action: str,
+) -> None:
+    undersized = png_bytes(floor - 1, floor // 2)
+    b64 = base64.b64encode(undersized).decode("ascii")
+    item, holder = _replying_item(label, _make_sprcad_body(b64))
+    page = fake_page([item])
+    holder.append(page)
+
+    with pytest.raises(WireFormatError) as exc_info:
+        await _run(page, resolution=resolution)
+
+    err = exc_info.value
+    assert err.route == IMAGE_UPSCALE_WRONG_SIZE
+    assert (err.charged, err.next_action) == (charged, next_action)
+    assert err.detail.startswith("Flow returned a ")
+    assert f"for a {label} upscale" in err.detail
+
+
+@pytest.mark.parametrize(
+    ("resolution", "label", "floor"),
+    [
+        (TargetResolution.RES_2K, "2K", 2000),
+        (TargetResolution.RES_4K, "4K", 3000),
+        (TargetResolution.RES_8K, "8K", 6000),
+    ],
+)
+async def test_migrated_upscale_accepts_an_image_at_the_scale_floor(
+    resolution: TargetResolution, label: str, floor: int
+) -> None:
+    sized = png_bytes(floor, floor // 2)
+    b64 = base64.b64encode(sized).decode("ascii")
+    item, holder = _replying_item(label, _make_sprcad_body(b64))
+    page = fake_page([item])
+    holder.append(page)
+
+    assert await _run(page, resolution=resolution) == sized
+
+
+async def test_migrated_upscale_rejects_an_unreadable_image_as_wrong_size() -> None:
+    """An image whose dimensions cannot be read is refused like the direct route does."""
+    unreadable = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    b64 = base64.b64encode(unreadable).decode("ascii")
+    item, holder = _replying_item("2K", _make_sprcad_body(b64))
+    page = fake_page([item])
+    holder.append(page)
+
+    with pytest.raises(WireFormatError) as exc_info:
+        await _run(page)
+
+    assert exc_info.value.route == IMAGE_UPSCALE_WRONG_SIZE
+    assert "unreadable" in exc_info.value.detail

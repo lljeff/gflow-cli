@@ -10,7 +10,7 @@ so you can run only what you can afford:
 
     pytest -m "e2e_auth"                         # zero credits
     pytest -m "e2e_tts"                          # network TTS, zero Flow credits
-    pytest -m "e2e_audio"                        # ElevenLabs credits; GFLOW_CLI_E2E_RUN_AUDIO=1
+    pytest -m "e2e_audio"                        # provider credits; GFLOW_CLI_E2E_RUN_AUDIO=1
     pytest -m "e2e_gemini"                       # billed Gemini key; GFLOW_CLI_E2E_RUN_GEMINI=1
     pytest -m "e2e_auth" tests/e2e/test_upload_consent_e2e.py  # $0; GFLOW_CLI_E2E_RUN_CONSENT=1
     pytest -m "e2e and not e2e_batch and not e2e_video"  # cheap
@@ -24,7 +24,7 @@ so you can run only what you can afford:
 | e2e_video  | 1 Veo credit     | 1–10 min          |
 | e2e_data   | same as above *  | +0 s              |
 | e2e_tts    | 0 Flow credits; provider network use may apply | 1–5 min |
-| e2e_audio  | 0 Flow credits; ~20 ElevenLabs credits per test | 1–3 min |
+| e2e_audio  | 0 Flow credits; ~20 ElevenLabs credits a test; Openverse free | 1–3 min |
 | e2e_gemini | 0 Flow credits; ~10 US cents on the Gemini key | 1–3 min |
 
 ``e2e_data`` is combined with ``e2e_image`` or ``e2e_video`` when its
@@ -56,7 +56,7 @@ import pytest
 
 from gflow_cli import paths
 from gflow_cli.api.image import Model
-from gflow_cli.api.model_catalog import retires_on
+from gflow_cli.api.model_catalog import RETIRED, retires_on
 from gflow_cli.api.video import VideoModel
 from gflow_cli.config import get_settings, reset_settings
 from gflow_cli.errors import FlowHostMigratedError, WireFormatError
@@ -328,11 +328,12 @@ def until_retired(model: VideoModel | Model) -> pytest.MarkDecorator:
 
     From the day Flow listed it as leaving, it skips with a reason naming that date, so a
     test that needs the model never fails, or bills, against its absence. The date is
-    static: if Flow postpones, update ``model_catalog.RETIRES_ON`` and the tests resume.
+    static: if Flow postpones, update ``model_catalog.RETIRES_ON`` and the tests resume. A
+    model in ``model_catalog.RETIRED`` is refused by gflow itself, so its tests always skip.
     """
     when = retires_on(model)
     return pytest.mark.skipif(
-        when is not None and date.today() >= when,
+        model in RETIRED or (when is not None and date.today() >= when),
         reason=f"#1375: Flow listed {model.value} as leaving on {when}; this test depends on it",
     )
 

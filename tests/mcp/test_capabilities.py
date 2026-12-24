@@ -60,6 +60,7 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "image upload": "upload",
     "data sync": "reconcile",
     "cancel": "abort.local",
+    "reconcile": "reconcile",
     "credits user": "credits.balance",
     "credits list": "credits.balance",
     "auth": None,
@@ -93,11 +94,13 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "data stats": None,
     "data usage": None,
     "docs": None,
+    "request-key": None,
     "doctor": None,
     "feedback": None,  # local issue draft, outside the generation lifecycle (#1803)
     "image upscale": None,
     "image layers": None,
     "image svg": None,
+    "image pptx": None,
     "instructions add": None,
     "instructions apply": None,
     "instructions disable": None,
@@ -212,7 +215,7 @@ def test_partial_generation_notes_name_what_is_missing(host: str) -> None:
     """A `partial` says what is missing, not only what works (migrated_composer)."""
     notes = caps.build_capabilities(host)["notes"]
     image = notes[_IMAGE]
-    for missing in ("Agent instructions", "image4", "`image batch`", "#995"):
+    for missing in ("Agent instructions", "`image batch`", "#995"):
         assert missing in image, f"{_IMAGE} note does not name {missing!r}"
     assert "exit 36" in image
     video = notes[_VIDEO]
@@ -474,9 +477,9 @@ def test_capabilities_doc_json_block_matches_the_code() -> None:
 
 
 def test_lifecycle_verbs_the_notes_call_unbuilt_still_do_not_exist() -> None:
-    """When #1194/#1199 land, or a top-level ``upload`` appears, this fails: update the
+    """When #1194 lands, or a top-level ``upload`` appears, this fails: update the
     capability values. #1200 shipped as ``image upload`` and keeps no top-level verb."""
-    built = {"status", "wait", "reconcile", "upload"} & set(main.commands)
+    built = {"status", "wait", "upload"} & set(main.commands)
     no_wait = [
         path
         for path in ("image t2i", "video t2v", "video i2v", "video r2v")
@@ -552,3 +555,13 @@ def test_no_spend_note_makes_no_gemini_claim() -> None:
     doc = caps.build_capabilities("auto", no_spend=True)
 
     assert "gemini" not in doc["notes"]["generate.image"].lower()
+
+
+def test_the_migrated_image_note_names_the_resolution_restriction() -> None:
+    """``--resolution`` always drives the composer (#1985), so a direct-only UUID ref exits 36."""
+    from gflow_cli import cli_capabilities
+
+    note = cli_capabilities._MIGRATED_IMAGE  # pyright: ignore[reportPrivateUsage]
+    assert "--resolution" in note and "#1985" in note and "exits 36" in note
+    doc = (Path(__file__).resolve().parents[2] / "docs" / "CAPABILITIES.md").read_text("utf-8")
+    assert "--resolution" in doc

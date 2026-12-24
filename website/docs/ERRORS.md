@@ -22,7 +22,8 @@ An MCP tool call that returns `status: "error"` (or `failed`, `rate_limited`,
 | `title` | yes | Short human summary of the class |
 | `detail` | no | What happened this time |
 | `status` | no | The literal HTTP status of the failed call, when there was one |
-| `remediation_hint` | no | What a person should do, in prose |
+| `remediation` | no | What a person should do, in prose |
+| `remediation_hint` | no | Deprecated alias of `remediation`, same value; removal planned for the next major release. In Python, `GFlowError.remediation_hint` is a property over `remediation` that warns when read; a subclass outside gflow that overrides that property is not consulted when the error is serialised or constructed |
 | `route` | no | Sanitized route name (never a full URL) |
 | `class` | CLI `--json`, worker | The concrete error class name (the worker's `errors/unknown` gives the qualified name, such as `playwright._impl._errors.TimeoutError`) |
 | `exit_code` | CLI `--json`, worker | The process exit code (table below) |
@@ -138,6 +139,11 @@ place today:
   remediation naming `gflow data download <media_id>`
   ([#1159](https://github.com/ffroliva/gflow-cli/issues/1159)); the exit code is
   unchanged.
+- A finished image whose link is malformed, is not HTTPS, or points outside the allowed Google
+  hosts raises `WireFormatError` with `charged: maybe`; the image stays in the Flow project.
+- A finished image whose download loses the connection on every attempt raises `NetworkError` (exit 6)
+  with `retryable: false`, `charged: maybe` and `next_action: reconcile`; the image stays in the Flow
+  project ([#2271](https://github.com/ffroliva/gflow-cli/issues/2271)).
 - A `video extend` poll failure on a submitted segment whose action is `reauth` or
   `fix_input` keeps that action but reads `charged: maybe` (or `yes` when already
   billed) with `retryable: false`; any other poll failure reads `maybe` / `reconcile`
@@ -208,6 +214,8 @@ place today:
   scene back or the render itself) reads `yes` / `reconcile`. Its hint is the free
   re-render as a command that runs: `gflow scene create --project <id> <clip refs>
   --out-file <path>`.
+- A queued run with `out_file` (MCP or `gflow serve`) that cannot deliver the file after generation
+  (`ConfigurationError`) reads `yes` or `maybe` and `reconcile`: the result is in the Flow project.
 - A direct submit Flow refuses as `PUBLIC_ERROR_UNUSUAL_ACTIVITY` (HTTP 200, an error frame and
   no generation record) is not billed, and is retried once from a new headless browser process.
   A second refusal is final (one exception follows): `WafRejectionError`
@@ -223,7 +231,7 @@ place today:
   `charged` / `next_action` depend on the scale. The scales measured to spend no credits (1080p,
   720p and the 270p GIF for video, 2K for image;
   [spike](https://github.com/ffroliva/gflow-cli/blob/develop/docs/superpowers/spikes/2026-11-29-export-billing-720p-270p.md)) read `no` / `wait`;
-  4K (a 4K video bills on click; 4K image billing is unmeasured and treated
+  4K (a 4K video bills on click; 4K and 8K image billing was measured once at 0 credits and is still treated
   the same), and a refusal on the `jwpduf` status poll, which
   runs after Flow accepted the export, read `maybe` / `reconcile`. No `retry_after` is given: no
   cooldown has been measured. Any other refusal of those RPCs stays `WireFormatError` (exit 7).
@@ -298,7 +306,12 @@ place today:
   (such as a raw browser-driver timeout) raised inside one of those steps, or inside a
   free-read region, also reads `charged: no`, keeping `next_action: none`,
   `retryable: false` and exit 1 (withheld if a submit request was observed leaving the
-  page). Outside them, for example on the first page load, it still reads `maybe`. On the
+  page). If such a submit left while an image or video prompt was composed (for example a
+  stray Enter in a mention picker), gflow does not click Create: the run stops with exit 23,
+  `charged: maybe`, `next_action: reconcile`, not retryable, because Flow may run that submit
+  and a second click could be billed again
+  ([#2018](https://github.com/ffroliva/gflow-cli/issues/2018)). Outside them, for example on
+  the first page load, it still reads `maybe`. On the
   MCP, worker and `serve` surfaces, an image or video generation that drives Flow's UI (not
   `video extend` or `video edit`, which record it at the click) records
   `submit_attempted` before the drive starts, so an unclassified exception raised during
@@ -386,6 +399,7 @@ reads `next_action: fix_input` when the endpoint refused the request (HTTP 4xx o
 | `https://gflow-cli.dev/errors/character-not-found` | `CharacterNotFoundError` | 11 | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/configuration` | `ConfigurationError` | 11 | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/profile-access` | `ProfileAccessError` | 11 | `no` | `fix_input` |
+| `https://gflow-cli.dev/errors/browser-sandbox-unavailable` | `BrowserSandboxUnavailableError` | 11 | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/profile-engine-downgrade` | `ProfileEngineDowngradeError` | 11 | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/profile-locked` | `ProfileLockedError` | 11 | `no` | `wait` |
 | `https://gflow-cli.dev/errors/auth-login-timeout` | `AuthLoginTimeoutError`, `IdentityRecheckPendingError` | 12 | `no` | `reauth` |
@@ -401,6 +415,7 @@ reads `next_action: fix_input` when the endpoint refused the request (HTTP 4xx o
 | `https://gflow-cli.dev/errors/video-model-selection` | `VideoModelSelectionError` | 18 | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/scene-concat` | `SceneConcatError` | 19 | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/video-assembly` | `VideoAssemblyError` | 1 | `no` | `fix_input` |
+| `https://gflow-cli.dev/errors/svg-conversion` | `SvgConversionError` | 1 | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/frame-extraction` | `FrameExtractionError` | 20 | `maybe` | `fix_input` |
 | `https://gflow-cli.dev/errors/video-processing` | `VideoProcessingError` | 20 | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/chain-partial` | `ChainPartialError` | 21 | `maybe` | `reconcile` |
@@ -467,6 +482,22 @@ generations made outside gflow can move it. Nano Banana 3 at 1K and 2K is counte
 its estimate can be earlier than the real reset. The field is omitted when there is no open window
 or the catalog cannot be read, and on video, layer, SVG and character refusals.
 
+### Content-safety and IP-filter reasons
+
+Flow's content-safety reasons (`PUBLIC_ERROR_UNSAFE_GENERATION`, `PUBLIC_ERROR_UNSAFE_CONTENT`,
+`PUBLIC_ERROR_UNSAFE_FACE`, `PUBLIC_ERROR_UNSAFE_IDENTITY`, and
+`PUBLIC_ERROR_IMAGE_OUTPUT_IP_FILTER`) map to `ContentPolicyError` (exit 5, `next_action: fix_input`,
+never retryable) across HTTP 400 replies, RPC error frames, and status polls.
+
+- `PUBLIC_ERROR_IMAGE_OUTPUT_IP_FILTER` means Flow filtered the generated image because its output
+  matched protected intellectual property. gflow does not retry it; describe a
+  different, non-copyrighted subject without recognizable characters, logos, or trademarks. Billing
+  for an IP-filtered generation attempt has not been measured live, so `charged` reports `maybe`, and a `movie run` scene refused for this
+  reason is reported `unconfirmed` and is not sent again by a re-run, unless Flow proved it did not charge. When
+  the run ends in an error, that error reads `next_action: reconcile` ([MOVIE](MOVIE.md),
+  [#2232](https://github.com/ffroliva/gflow-cli/issues/2232)). A reply that carries generated images beside this reason is
+  still read as the refusal; whether Flow sends one has not been measured.
+
 ### Provider credits
 
 `provider-credits` (exit 37) means a third-party provider that gflow calls on the user's own key,
@@ -480,7 +511,10 @@ caller's branch is the same, and `ProviderCreditsError` is a subclass of
 
 `media-attribution` (exit 26) means gflow could not establish which project
 assets the request produced. Inspect the project's recent results before
-submitting again, since the generation may already have been billed.
+submitting again, since the generation may already have been billed. `gflow reconcile`
+exits 26 with the same type when a job stays unsettled: `next_action` is `wait` while
+Flow is still generating it, and `reconcile` when Flow's listing does not prove the outcome
+([USAGE § `gflow reconcile`](USAGE.md#gflow-reconcile)).
 
 ### Envelopes built without an error class
 
@@ -491,7 +525,7 @@ members. They have no exit code of their own.
 |---|---|---|---|---|
 | `https://gflow-cli.dev/errors/unknown` | MCP and worker, an unclassified failure (the message is never shared; the worker's `detail` is its SHA-256 and `class` names the exception class; reads `charged: no` when raised inside a pre-submit or free-read region with no submit sent, keeping `next_action: none`; once the worker records a `submit_attempted` checkpoint or cannot read its task checkpoint, it fails closed to `indeterminate` with `charged: maybe` and `next_action: reconcile` even if no submit was sent) | — | `maybe` | `none` |
 | `https://gflow-cli.dev/errors/bad-parameter` | MCP, a tool argument it refuses; CLI `--json`, a usage error raised by the command (exits 2) | — | `no` | `fix_input` |
-| `https://gflow-cli.dev/errors/confirmation-required` | MCP `gflow_media_trash` without `confirm=true`; CLI `gflow media trash` without `--yes` in non-interactive `--json` mode (exits 2, and its envelope omits `next_action`) | — | `no` | `fix_input` |
+| `https://gflow-cli.dev/errors/confirmation-required` | MCP `gflow_media_trash` without `confirm=true`; CLI `gflow media trash` without `--yes` in non-interactive `--json` mode (exits 2, and its envelope omits `next_action`); CLI `gflow video extend` and `gflow video chain` without `--yes` when stdin is not a terminal and a run would submit (exits 2 before any request, in the `{"status": "fail", "error": {...}}` envelope with `next_action`; without `--json` a one-line message on stderr) | — | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/no-profile` | MCP and CLI `--json` (exits 2), no profile, or its directory is missing | — | `no` | `reauth` |
 | `https://gflow-cli.dev/errors/no-default-profile` | MCP and CLI `--json` (exits 2), several profiles and no default | — | `no` | `fix_input` |
 | `https://gflow-cli.dev/errors/profile-marker-missing` | MCP `gflow_auth_status` | — | `no` | `reauth` |
@@ -509,7 +543,9 @@ A task `gflow cancel` / `tasks/cancel` aborts after its submit is stored `abando
 `server-cancel-unavailable` (`maybe` / `reconcile`); one a server shutdown stopped after
 its submit is `indeterminate-outcome`, still `reconcile`, because Flow may have made it.
 `TaskCancelledError` is what a worker raises when it finds its row aborted at the submit
-gate; it never reaches the queue row, which stays `cancelled`. None of the worker's documents carries an
+gate; it never reaches the queue row, which stays `cancelled`. `gflow reconcile <id>` settles an
+`abandoned` or `indeterminate` task, or a `failed` one that says `reconcile`, when Flow's listing
+proves its outcome. None of the worker's documents carries an
 HTTP `status`: no HTTP call failed.
 
 `tests/test_problem_details_extensions.py` fails when a `type` is missing here or a row
@@ -536,6 +572,7 @@ which is sent once more with the image itself. Exit codes below are the default 
 | Timeout or drop after the request was sent | `TransportTimeoutError` (9) | `maybe` | `reconcile` |
 | Blocked, or no image produced | `ContentPolicyError` (5) | `maybe` | `fix_input` |
 | Any other reply without a readable image | `WireFormatError` (7) | `maybe` | `reconcile` |
+| Returned image fails decode (raw bytes kept at the output path) | `WireFormatError` (7), names the path and interaction id | `yes` | `reconcile` |
 | Image returned but not saved | `ConfigurationError` (11), names the interaction id | `yes` | `reconcile` |
 
 With `reconcile`, check the usage of the key in Google AI Studio before running the command

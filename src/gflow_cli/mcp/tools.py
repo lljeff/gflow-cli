@@ -66,7 +66,10 @@ from gflow_cli.errors import (
 )
 from gflow_cli.mcp.auth_status_errors import auth_status_error
 from gflow_cli.mcp.envelope_status import outcome_of
-from gflow_cli.mcp.generation_params import BrowserVisibilityParam, VideoPayloadInputs
+from gflow_cli.mcp.generation_params import (
+    BrowserVisibilityParam,
+    VideoPayloadInputs,
+)
 from gflow_cli.mcp.generation_params import adapt_tools as _adapt_tools
 from gflow_cli.mcp.generation_params import bad_param as _bad_param
 from gflow_cli.mcp.generation_params import browser_visibility as _browser_visibility
@@ -76,7 +79,7 @@ from gflow_cli.mcp.generation_params import profile_error as _profile_error
 from gflow_cli.mcp.generation_params import task_output_assets as _task_output_assets
 from gflow_cli.mcp.generation_params import upscale_route_for as _upscale_route
 from gflow_cli.mcp.generation_params import visibility_setting as _visibility_setting
-from gflow_cli.mcp.out_file import OutFileParam
+from gflow_cli.mcp.out_file import OutFileParam, checked_input, checked_refs, confine_to_output_dir
 from gflow_cli.mcp.rate_limit import _TokenBucket  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.mcp.server import no_spend_active, server
 from gflow_cli.mcp.tasks_extension import detach
@@ -683,19 +686,8 @@ async def _run_generation_task(
 
 
 def _confine_to_output_dir(value: str) -> Path:
-    """Resolve a caller-supplied path and require it to stay inside the output directory.
-
-    MCP callers may be driven by untrusted content, so ``output`` / ``out_dir`` must not be
-    able to write outside ``settings.output_dir``. Relative values are taken relative to it.
-    Raises ``ValueError`` for escapes (``..``, absolute paths elsewhere, symlinks out).
-    """
-    base = get_settings().output_dir.resolve()
-    candidate = (base / Path(value)).resolve()  # absolute `value` replaces base; checked below
-    if not candidate.is_relative_to(base):
-        raise ValueError(
-            f"path {value!r} is outside the configured output directory; pass a path relative to it"
-        )
-    return candidate
+    """Resolve a caller-supplied path and require it to stay inside the output directory."""
+    return confine_to_output_dir(value, get_settings().output_dir)
 
 
 def _confined_output_file(output: str) -> str | dict[str, Any]:
@@ -905,11 +897,13 @@ def _resolve_image_path(
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Resolve a user-supplied image path.
 
-    Returns ``(resolved_path, None)`` when ``raw`` is an existing file, or
-    ``(None, error_dict)`` with an RFC 9457 bad-parameter error otherwise.
-    Shared by the image and video tools so the validation message stays uniform.
+    Returns ``(resolved_path, None)`` when ``raw`` is an existing file the caller may read,
+    or ``(None, error_dict)`` with an RFC 9457 bad-parameter error otherwise.
     """
-    path = Path(raw).resolve()
+    allowed, refusal = checked_input(raw)
+    if refusal:
+        return None, _bad_param(title, f"{label} {refusal}")
+    path = Path(allowed).resolve()
     if not path.is_file():
         return None, _bad_param(title, f"{label} '{raw}' does not exist or is not a file.")
     return str(path), None
@@ -1010,7 +1004,7 @@ def _build_video_media_inputs(
         "Generate a video using Google Flow's Veo model. "
         "Modes: t2v (text-to-video), i2v (image-to-video), r2v (reference-to-video). "
         "Aspects: 9:16, 16:9. "
-        "Optional model (veo_lite/veo_fast/veo_quality/omni_flash/omni_1_2_flash), "
+        "Optional model (veo_lite/omni_1_2_flash), "
         "duration (seconds; omni_1_2_flash takes 3-15, at most 10 with an end_frame), "
         "and count select the Veo model, clip length, and batch size (CLI parity). "
         "Tag a saved project character by name with @CharacterName (referenceEntities). "
@@ -1097,23 +1091,19 @@ async def gflow_generate_video(  # NOSONAR
         reference_entity_names: Display names paired positionally with
             ``reference_entities`` (mirrors ``--reference-entity-name``). A matching
             prompt mention can fill a missing name on flow.google.com.
-        model: Optional Veo model — 'veo_lite', 'veo_fast', 'veo_quality',
-            'omni_flash', 'omni_1_2_flash' (aliases accepted, mirrors the CLI ``--model``). When
+        model: Optional Veo model — 'veo_lite' or 'omni_1_2_flash'
+            (aliases accepted, mirrors the CLI ``--model``). When
             omitted, Flow's UI default applies EXCEPT for i2v with frames,
             where the transport defaults to veo-lite. Every model supports i2v
-            with a start frame and with an end frame; 'omni_flash' was the last
-            exception and its end-frame route was wire-verified 2026-09-02
-            (refs #125, #626).
+            with a start frame and with an end frame (refs #125, #626).
         duration: Optional clip length in seconds (mirrors the CLI ``--duration``):
             Every integer 3–15 on explicit ``omni_1_2_flash`` (11–15 needs a Google AI
-            plan; with an ``end_frame`` at most 10, #1178), 4/6/8 on Veo 3.1, 4/6/8/10
-            on ``omni_flash``; whether the account's cohort renders the control is
-            decided pre-submit at zero cost.
+            plan; with an ``end_frame`` at most 10, #1178), 4/6/8 on Veo 3.1;
+            whether the account's cohort renders the control is decided pre-submit at zero cost.
             When omitted, Flow's per-model default applies. On the migrated
-            flow.google.com host an 'r2v' request with explicit omni_flash accepts
-            4/6/8/10, and explicit ``omni_1_2_flash`` every integer 3-15 through its
-            duration slider. Veo or an unspecified model accepts only 8: measured
-            shorter Veo requests dropped references and billed text-to-video instead.
+            flow.google.com host an 'r2v' request with explicit ``omni_1_2_flash`` accepts every
+            integer 3-15 through its duration slider. Veo or an unspecified model accepts only 8:
+            measured shorter Veo requests dropped references and billed text-to-video instead.
             Omitted r2v duration still pins 8 to avoid inherited editor settings.
         resolution: Optional video resolution — '360p' or '720p' (Omni models only,
             mirrors the CLI ``--resolution``). When omitted, Flow's default applies. On any
@@ -1239,7 +1229,7 @@ async def gflow_generate_video(  # NOSONAR
             return _bad_param("Unsupported duration for model", str(exc))
 
     # Before the rate limiter: a refused tools item spends no token and no lookup (#1831).
-    adapted = _adapt_tools(tools, category="video")
+    adapted = _adapt_tools(tools, category="video", prompt=prompt)
     if isinstance(adapted, dict):
         return adapted
     tool_specs = adapted
@@ -1563,6 +1553,10 @@ async def gflow_download_media(
 ) -> dict[str, Any]:
     """Recover an already-generated asset by media id.
 
+    For a Flow video, a differing existing file is kept: the download goes to
+    <media_id>_<tag>.mp4, reusing an identical tagged file. Catalog copies with a
+    matching recorded hash stay active; other or unhashed copies are superseded.
+
     Args:
         media_id: The Flow media ID, as shown by ``gflow_list_projects`` assets or the
             catalog. This is the id a failed-download generation left behind.
@@ -1598,9 +1592,9 @@ async def gflow_download_media(
 @server.tool(
     name="gflow_upscale_image",
     description=(
-        "Upscale a platform-generated Flow image to 2K or 4K and save it locally. "
+        "Upscale a platform-generated Flow image to 2K, 4K or 8K and save it locally. "
         "media_id is the UUID of the image to upscale. "
-        "scale is '2k' or '4k' (4k requires Ultra subscription; Pro/Plus accounts support 2k). "
+        "scale is '2k', '4k' or '8k' (4k/8k are Ultra-only; Pro/Plus accounts support 2k). "
         "project is optional (resolved from the local catalog when omitted). "
         "out_dir is the output directory (defaults to configured images directory; "
         "must resolve inside the configured output directory). "
@@ -1609,7 +1603,7 @@ async def gflow_download_media(
         "(GFLOW_CLI_BROWSER_VISIBILITY overrides it); under auto a refused token is retried once "
         "headed. A 2K refusal with a named reason returns UpscaleUnavailableError (exit 22); a "
         "refused 4K goes to the download menu, which returns exit 22 when it lacks the scale. "
-        "No-spend mode allows only 2K, which spends no credits. The cost of 4K is unmeasured."
+        "No-spend mode allows only 2K, which spends no credits. 4K and 8K may spend credits."
     ),
 )
 @_guarded
@@ -1620,11 +1614,11 @@ async def gflow_upscale_image(
     out_dir: str | None = None,
     profile: str = _DEFAULT_PROFILE,
 ) -> dict[str, Any]:
-    """Upscale a platform-generated image to 2K or 4K.
+    """Upscale a platform-generated image to 2K, 4K or 8K.
 
     Args:
         media_id: The Flow media ID (UUID) of the generated image.
-        scale: Target resolution: '2k' or '4k' (4k is Ultra-only).
+        scale: Target resolution: '2k', '4k' or '8k' (4k/8k are Ultra-only).
         project: Project UUID that owns the media. Resolved from local catalog when omitted.
         out_dir: Output directory, inside the configured output dir (the default).
         profile: Profile name (overrides default).
@@ -1642,7 +1636,7 @@ async def gflow_upscale_image(
             "MCP no-spend mode allows only 2k image upscales.",
             status=403,
             remediation_hint=(
-                "A 4k upscale needs an MCP server started without --no-spend "
+                "A 4k or 8k upscale needs an MCP server started without --no-spend "
                 "(and without GFLOW_MCP_NO_SPEND); "
                 "scale='2k' stays available here and draws from the image quota."
             ),
@@ -2018,17 +2012,17 @@ async def gflow_auth_status(profile: str = _DEFAULT_PROFILE) -> dict[str, Any]:
     if error is None:
         from gflow_cli.errors import AuthExpiredError
 
+        login = (
+            f"Run 'gflow auth login --profile {resolved}' in your local "
+            "terminal (interactive; not available through MCP)."
+        )
         error = {
-            **_gflow_error_dict(AuthExpiredError(status.detail)),
+            **_gflow_error_dict(AuthExpiredError(status.detail, remediation=login)),
             # AuthExpiredError only carries an HTTP status when built from a
             # real response; a dead/missing session is semantically a 401.
             "status": 401,
             # #1201: a credit-free probe; AuthExpiredError's default "maybe" covers polls.
             "charged": "no",
-            "remediation_hint": (
-                f"Run 'gflow auth login --profile {resolved}' in your local "
-                "terminal (interactive; not available through MCP)."
-            ),
         }
     return {
         "status": status.outcome.value,
@@ -2075,8 +2069,8 @@ def _format_mcp_error(exc: GFlowError) -> str:
     """
     error_class = type(exc).__name__
     main_msg = exc.detail if exc.detail else exc.title
-    if exc.remediation_hint:
-        return f"[{error_class}] {main_msg} (Remediation: {exc.remediation_hint})"
+    if exc.remediation:
+        return f"[{error_class}] {main_msg} (Remediation: {exc.remediation})"
     return f"[{error_class}] {main_msg}"
 
 
@@ -2222,12 +2216,14 @@ async def gflow_instructions_add(
     Returns:
         Dict with 'status', 'project_id', and the created 'card'.
     """
-
     await asyncio.to_thread(refuse_provider_refs, refs)
+    checked, refusal = checked_refs(refs or ())
+    if refusal:
+        return _bad_param("Invalid Input", f"Instruction ref {refusal}")
 
     async def _op(client: FlowApiClient) -> dict[str, Any]:
         brief = await client.get_agent_info(project)
-        image_ids, char_ids = await classify_refs(client, project, tuple(refs or ()))
+        image_ids, char_ids = await classify_refs(client, project, tuple(refs or ()), checked)
         card = AgentInstruction(
             text=text,
             enabled=enabled,
@@ -2393,8 +2389,11 @@ async def gflow_instructions_apply(
     Returns:
         Dict with 'status', 'project_id', and the applied 'cards'.
     """
-
     await asyncio.to_thread(refuse_provider_refs, *(card.get("ref") for card in cards))
+    card_refs = [str(r) for c in cards if isinstance(c.get("ref"), list) for r in c["ref"]]
+    checked, refusal = checked_refs(card_refs)
+    if refusal:
+        return _bad_param("Invalid Input", f"Instruction ref {refusal}")
 
     async def _op(client: FlowApiClient) -> dict[str, Any]:
         require_labs_instructions(client, route="agentInfo")  # before the uploads (#1812)
@@ -2405,7 +2404,7 @@ async def gflow_instructions_apply(
                 msg = "each card's 'ref' must be a list of strings."
                 raise ValueError(msg)
             refs = tuple(str(r) for r in cast("list[Any]", raw_refs))
-            image_ids, char_ids = await classify_refs(client, project, refs)
+            image_ids, char_ids = await classify_refs(client, project, refs, checked)
             built.append(
                 AgentInstruction(
                     text=str(entry.get("text", "")),

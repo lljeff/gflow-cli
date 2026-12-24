@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Annotated, Any
 
 from pydantic import Field
@@ -49,8 +49,9 @@ _DESCRIPTION = (
     "drive them on flow.google.com yet. A finished run is `completed`, with "
     "`partial` true when some scenes are not on disk, "
     "and each scene reports ok, billed_not_downloaded (fetch it with gflow_download_media or "
-    "call again), unconfirmed (sent by a run that stopped before Flow answered; never "
-    "sent again automatically), failed or not_started. One run holds the profile until "
+    "call again), unconfirmed (sent, but Flow did not answer or refused it with "
+    "PUBLIC_ERROR_IMAGE_OUTPUT_IP_FILTER; never sent again automatically: check the Flow "
+    "project and give the scene a new id), failed or not_started. One run holds the profile until "
     "it ends and takes minutes per scene: prefer wait=false and read it back with "
     "tasks/get. "
     "manifest_path, out_dir and the manifest's output_dir must be inside the configured "
@@ -63,10 +64,7 @@ def _bad(detail: str) -> dict[str, Any]:
 
 
 def _confine(value: str) -> Path:
-    """``value`` under the output directory; a UNC or device path is refused before any
-    filesystem call, so Windows never opens an SMB connection for it."""
-    if value.startswith(("\\\\", "//")) or PureWindowsPath(value).drive.startswith("\\\\"):
-        raise ValueError(f"{value!r} is a network path; use a path under the output directory.")
+    """``value`` under the output directory; the shared check refuses network paths first."""
     return common._confine_to_output_dir(value)  # pyright: ignore[reportPrivateUsage]
 
 

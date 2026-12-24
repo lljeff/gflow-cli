@@ -8,6 +8,7 @@ records that run as succeeded, as it does a partial Flow run.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import mimetypes
 import os
@@ -16,7 +17,7 @@ import uuid
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
 
@@ -28,7 +29,7 @@ from gflow_cli.api.image import ASPECT_TO_CLI, Model, saved_images_warnings
 from gflow_cli.data.models import AssetKind, OperationKind
 from gflow_cli.data.recorder import OperationRecorder
 from gflow_cli.data.repository import verified_local_path
-from gflow_cli.errors import ConfigurationError, GFlowError
+from gflow_cli.errors import ConfigurationError, GFlowError, WireFormatError
 from gflow_cli.paths import (
     adjust_key_extension,
     extension_from_magic,
@@ -37,9 +38,10 @@ from gflow_cli.paths import (
     numbered_path,
 )
 from gflow_cli.redaction import redact_prompt, redact_sensitive_text
+from gflow_cli.services.image_decode import check_image_decodes
 from gflow_cli.services.image_ports import GEMINI_PROFILE, ImageCall, ReferenceImage
 from gflow_cli.services.mentions import parse_mentions
-from gflow_cli.storage import cloud_info_from_path, write_asset_async
+from gflow_cli.storage import cloud_info_from_path, is_cloud_path, write_asset_async
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -152,6 +154,14 @@ async def generate_api_images(
         recorder.close()
 
 
+@dataclass(frozen=True)
+class _PendingImage:
+    image: GeneratedImage
+    result: ImageResult
+    position: int
+    saved_path: Path | None = None
+
+
 async def _run(
     provider: ImageProvider,
     request: GenerateImageRequest,
@@ -174,19 +184,26 @@ async def _run(
     images: list[GeneratedImage] = []
     saved: list[Path] = []
     warnings: list[dict[str, Any]] = []
-    in_hand: ImageResult | None = None
+    pending: _PendingImage | None = None
     error: GFlowError | None = None
     try:
         for position in range(count):
             call, result = await _call(provider, call, refs, observe, billed_before=bool(saved))
-            in_hand = result
             image = _generated(request, result)
-            path = await _save(settings, target(position + 1, image.media_name), result)
+            pending = _PendingImage(image=image, result=result, position=position)
+            path, save_warning = await _save(
+                settings, target(position + 1, image.media_name), result
+            )
+            pending = _PendingImage(image=image, result=result, position=position, saved_path=path)
+            if (decode_reason := await check_image_decodes(result.data)) is not None:
+                raise _decode_error(decode_reason, path, result)
+            if save_warning is not None:
+                warnings.append(save_warning)
             images.append(image)
             saved.append(path)
             if len(saved) == 1:
                 telemetry.note_transport("api")
-            in_hand = None
+            pending = None
             _record(
                 warnings,
                 image,
@@ -207,6 +224,13 @@ async def _run(
             media_ids = tuple(i.media_name for i in images)
             observe(GenerationCheckpoint(phase="remote_started", media_ids=media_ids))
     except Exception as exc:
+        _record_unsaved(
+            recorder,
+            op_id=op_id,
+            pending=pending,
+            stored=settings.gemini_store,
+            prompt=request.prompt,
+        )
         # A failure after a saved image is a partial result: the saved images were billed.
         if not saved:
             _finish_quietly(recorder, op_id, exc)
@@ -225,7 +249,14 @@ async def _run(
         )
         mark_prior_work_billed(error, True, hint=hint)
     except BaseException:  # Ctrl-C, task cancel: the call in flight may have been billed
-        _finish_quietly(recorder, op_id, _interrupted(in_hand))
+        _record_unsaved(
+            recorder,
+            op_id=op_id,
+            pending=pending,
+            stored=settings.gemini_store,
+            prompt=request.prompt,
+        )
+        _finish_quietly(recorder, op_id, _interrupted(pending))
         raise
     _record(
         warnings,
@@ -296,7 +327,20 @@ def _target(
     return image_output_path(settings.output_dir, job_id=media_id, index=index)
 
 
-async def _save(settings: Settings, path: Path, result: ImageResult) -> Path:
+async def _inspect_declared_target(declared: Path) -> Literal["free", "occupied", "unverified"]:
+    """Inspect whether *declared* is free, occupied, or unverified on cloud storage."""
+    if is_cloud_path(declared):
+        try:
+            return "occupied" if await asyncio.to_thread(declared.exists) else "free"
+        except Exception:  # noqa: BLE001 - cloud backends raise non-OSError (e.g. gcsfs HttpError)
+            return "unverified"
+    return "occupied" if os.path.lexists(declared) else "free"
+
+
+async def _save(
+    settings: Settings, path: Path, result: ImageResult
+) -> tuple[Path, dict[str, Any] | None]:
+    suffix_warning: dict[str, Any] | None = None
     try:
         path = adjust_key_extension(_flow_session.write_target(settings, path), result.data)
         if (
@@ -308,8 +352,32 @@ async def _save(settings: Settings, path: Path, result: ImageResult) -> Path:
             declared = path.with_suffix(mimetypes.guess_extension(result.mime_type) or path.suffix)
             # The preflight could not know this name: take it only when nothing is there.
             # lexists: a dangling Windows junction is neither a symlink nor existing.
-            if settings.storage_uri or not os.path.lexists(declared):
-                path = declared
+            if declared != path:
+                state = await _inspect_declared_target(declared)
+                if state == "free":
+                    path = declared
+                elif state == "occupied":
+                    suffix_warning = {
+                        "type": "declared_suffix_kept_existing",
+                        "path": str(path),
+                        "existing_path": str(declared),
+                        "mime_type": result.mime_type,
+                        "message": (
+                            f"{declared} already exists and was kept; saved the "
+                            f"{result.mime_type} image at {path} instead."
+                        ),
+                    }
+                else:
+                    suffix_warning = {
+                        "type": "declared_suffix_unverified",
+                        "path": str(path),
+                        "existing_path": str(declared),
+                        "mime_type": result.mime_type,
+                        "message": (
+                            f"Could not verify whether {declared} already exists; saved the "
+                            f"{result.mime_type} image at {path} instead."
+                        ),
+                    }
         await write_asset_async(path, result.data, charged="yes", next_action="reconcile")
     except Exception as exc:  # noqa: BLE001 - every fault here comes after a billed image
         said = exc.detail if isinstance(exc, ConfigurationError) else type(exc).__name__
@@ -327,7 +395,7 @@ async def _save(settings: Settings, path: Path, result: ImageResult) -> Path:
             next_action="reconcile",
         )
         raise error from None
-    return path
+    return path, suffix_warning
 
 
 # The first bytes of each format the writer renames a file for.
@@ -390,6 +458,60 @@ def _record(
         warnings.append(warning)
 
 
+def _record_unsaved(
+    recorder: OperationRecorder,
+    *,
+    op_id: str,
+    pending: _PendingImage | None,
+    stored: bool,
+    prompt: str,
+) -> None:
+    """Catalog a paid image whose save failed or was interrupted (#2074)."""
+    if pending is None:
+        return
+    try:
+        recorder.add_api_image(
+            op_id=op_id,
+            image=pending.image,
+            saved_path=pending.saved_path,
+            position=pending.position,
+            interaction_id=pending.result.interaction_id,
+            stored=stored,
+            usage=pending.result.usage,
+            cloud_info=(
+                cloud_info_from_path(pending.saved_path) if pending.saved_path is not None else None
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - never mask the save error or interrupt
+        detail = redact_sensitive_text(redact_prompt(str(exc), prompt))
+        logger.warning(
+            "data.persistence_failed_after_success",
+            error_class=type(exc).__name__,
+            detail=detail,
+            media_id=pending.image.media_name,
+            local_path=str(pending.saved_path) if pending.saved_path is not None else None,
+        )
+
+
+def _decode_error(reason: str, path: Path, result: ImageResult) -> WireFormatError:
+    """A returned paid image failed to decode after its raw bytes were preserved at *path*."""
+    interaction = f" (interaction {result.interaction_id})" if result.interaction_id else ""
+    error = WireFormatError(
+        detail=(
+            f"The returned image{interaction} did not decode ({reason}); "
+            f"raw bytes were kept at {path}."
+        ),
+        route=_ROUTE,
+        remediation_hint=f"Inspect the preserved bytes at {path}. {_RECONCILE_HINT}",
+    )
+    error.title = "Gemini API returned an unreadable image"
+    error.args = (f"{error.title}: {error.detail}",)
+    error.charged = "yes"  # the API returned an image, as when saving it fails
+    error.next_action = "reconcile"
+    error.retryable = False
+    return error
+
+
 def _finish_quietly(recorder: OperationRecorder, op_id: str, error: BaseException | None) -> None:
     try:
         recorder.finish_api_image(op_id=op_id, error=error)
@@ -411,14 +533,21 @@ def _untyped_after_save(exc: Exception) -> GFlowError:
     return error
 
 
-def _interrupted(result: ImageResult | None = None) -> GFlowError:
+def _interrupted(pending: _PendingImage | None = None) -> GFlowError:
     detail = _INTERRUPTED
     charged = "maybe"
-    if result is not None:
-        detail = (
-            f"Image generation completed (interaction {result.interaction_id}), "
-            "but saving was interrupted."
-        )
+    if pending is not None:
+        interaction = pending.result.interaction_id
+        if pending.saved_path is not None:
+            detail = (
+                f"Image generation completed (interaction {interaction}) and was saved at "
+                f"{pending.saved_path}, but verification was interrupted."
+            )
+        else:
+            detail = (
+                f"Image generation completed (interaction {interaction}), "
+                "but saving was interrupted."
+            )
         charged = "yes"
     return GFlowError(
         detail,
@@ -467,6 +596,7 @@ def _resolve_references(
     settings: Settings,
 ) -> _References:
     files: list[Path] = []
+    optional_files: list[Path] = []
     asset_ids: list[str] = []
     continuation: str | None = None
     for ref in references:
@@ -479,12 +609,28 @@ def _resolve_references(
         interaction = _continuable(repo, asset, request, settings)
         if interaction and len(references) == 1:
             continuation = interaction
-            files.extend([local] if local else [])
+            if local is not None:
+                optional_files.append(local)
         elif local is None:
             raise _refusal(f"The image {ref.name} has no local copy to send.")
         else:
             files.append(local)
+    if continuation is not None and not files:
+        resend = _read_optional_resend(optional_files)
+        # A copy too large to resend is not read again by the post-save check either.
+        checked = tuple(optional_files) if resend else ()
+        return _References(resend, checked, tuple(asset_ids), continuation)
     return _References(_read_references(files), tuple(files), tuple(asset_ids), continuation)
+
+
+def _read_optional_resend(files: list[Path]) -> tuple[ReferenceImage, ...]:
+    """Read local bytes only for a 404 resend; never block a stored-interaction edit."""
+    if not files:
+        return ()
+    try:
+        return _read_references(files)
+    except ConfigurationError:
+        return ()
 
 
 def _catalog_image(repo: DataRepository, media_id: str) -> AssetLookup:

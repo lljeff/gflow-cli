@@ -73,6 +73,20 @@ TOKEN_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
 # maintainer's email in SECURITY's reporting table becomes actionable GitHub
 # private-reporting steps, not a placeholder address.
 FILE_OVERRIDES: dict[str, tuple[tuple[str, str], ...]] = {
+    # GitHub and `gflow docs` show an iframe as raw text, so the canonical page carries a
+    # linked thumbnail and only the site gets the player.
+    "FIRST_VIDEO_RECIPE.md": (
+        (
+            "[![Watch the video: the kitten presenter from the gflow 0.120 announcement]"
+            "(https://i.ytimg.com/vi/EbPpdjdAI7w/maxresdefault.jpg)](https://youtu.be/EbPpdjdAI7w)",
+            '<iframe src="https://www.youtube-nocookie.com/embed/EbPpdjdAI7w" '
+            'title="The kitten presenter from the gflow 0.120 announcement" '
+            'style="width:100%;aspect-ratio:16/9;border:0" '
+            'allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen '
+            'loading="lazy">'
+            "</iframe>",
+        ),
+    ),
     # The privacy notice must name its controller; the site names the public handle, not
     # the private name the token pass would otherwise mangle into "your.name Oliva".
     "TELEMETRY.md": (
@@ -134,6 +148,10 @@ DESCRIPTIONS: dict[str, str] = {
         "When gflow-cli opens a browser: headless to mint reCAPTCHA tokens or drive measured Flow "
         "surfaces, a visible window for the rest, and the mode of each command."
     ),
+    "FIRST_VIDEO_RECIPE.md": (
+        "Make a first AI video with gflow-cli from nothing: create an avatar and a desk studio "
+        "in Google Flow, make the avatar talk, give it a voice and add free music."
+    ),
     "AVATAR_VIDEO_RECIPE.md": (
         "A gflow-cli recipe for a talking-avatar video: one Google Flow character speaking across "
         "three camera angles, joined into one cut, with prompts and a script."
@@ -186,9 +204,43 @@ DESCRIPTIONS: dict[str, str] = {
         "Known gflow-cli issues: behaviour that is broken, surprising or limited by design when "
         "driving Google Flow, each with its workaround and tracking issue."
     ),
+    "GOOGLE_FLOW_MCP.md": (
+        "Connect Claude, Codex, Cursor or VS Code to Google Flow: a free, open-source MCP "
+        "server for Veo video and Nano Banana images, set up in three commands."
+    ),
+    "GOOGLE_FLOW_ANTIGRAVITY.md": (
+        "Google Flow MCP setup for Antigravity: add gflow-cli with one command to generate Veo "
+        "video and Nano Banana images from the Antigravity app, CLI or IDE."
+    ),
+    "GOOGLE_FLOW_CLAUDE_CODE.md": (
+        "Google Flow in Claude Code: add the free gflow-cli MCP server or plugin to "
+        "generate Veo video and Nano Banana images with your own Google account."
+    ),
+    "GOOGLE_FLOW_CODEX.md": (
+        "Google Flow in Codex: add the free gflow-cli MCP server with one command to "
+        "generate Veo video and Nano Banana images with your own Google account."
+    ),
+    "GOOGLE_FLOW_BULK_IMAGE_GENERATOR.md": (
+        "A free Google Flow bulk image generator for the command line: put one prompt per "
+        "line in a text file and download every image, with no browser extension."
+    ),
+    "QUICKSTART_JA.md": (
+        "gflow-cli 日本語クイックスタート：インストールとサインインのあと、コマ"
+        "ンドラインや AI アシスタント（MCP）から Google Flow を使い、"
+        "Veo の動画と Nano Banana の画像を生成します。インストール手順、"
+        "生成の例、Claude Code と Codex の接続方法を掲載しています。"
+    ),
+    "GOOGLE_FLOW_API.md": (
+        "Google Flow has no public API. Compare the official Gemini API with automating Flow on "
+        "your own credits, and call Flow from a script or over HTTP."
+    ),
+    "COMPARISON.md": (
+        "gflow-cli, flow-mcp, FlowKit and useapi.net compared: how each Google Flow automation "
+        "tool installs, runs and is priced, and which one fits."
+    ),
     "MCP.md": (
-        "The gflow-cli MCP server connects Claude Code, Cursor, Codex and VS Code to Google Flow "
-        "for Veo video and Nano Banana images: tools, transports and security."
+        "Reference for the gflow-cli MCP server: every tool, stdio and HTTP transports, client "
+        "configuration, credit controls and the security model."
     ),
     "MEDIA_LIBRARY.md": (
         "How Google Flow stores, names and lists project media, and the pitfalls gflow-cli found "

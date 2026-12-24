@@ -34,9 +34,10 @@ Flow's own submit. Everything else is routed to `ui_automation` before the brows
 | Request | Direct | Measured by |
 |---|---|---|
 | Text-to-image, model `nano2` / `nano21` (sent as `BELUGA`) | yes | 10 consecutive live generations |
-| Text-to-image, model `nano2-lite` (`HARBOR_SEAL`), `nano-pro` (`GEM_PIX_2`), or `nano3` (`BELUGA_THINKING_MED`), 9:16 aspect (the CLI default; the MCP image tool defaults to 1:1, so an MCP call goes direct only with `aspect="9:16"`), count 1, no reference, no character | yes | one live generation each on direct `ogiZ0b` (768x1376 for `HARBOR_SEAL` and `GEM_PIX_2`, 1530x2720 for `BELUGA_THINKING_MED`), with each model name sent in the measured request and an image returned; for `HARBOR_SEAL` and `GEM_PIX_2` the spike did not separately prove which model rendered it ([#1549](https://github.com/ffroliva/gflow-cli/issues/1549)), while the `BELUGA_THINKING_MED` image came back at its own larger size ([#1922](https://github.com/ffroliva/gflow-cli/issues/1922)) |
-| One image reference from another project with `nano2-lite`, `nano-pro`, or `nano3`, 9:16, count 1 ([#1906](https://github.com/ffroliva/gflow-cli/issues/1906), [#1922](https://github.com/ffroliva/gflow-cli/issues/1922)) | yes | one live generation each from an image of another project, the reference visible in the result (`nano3` returned 1530x2720) |
-| Any other shape of `nano2-lite`, `nano-pro`, or `nano3` (another aspect, count above 1, several references, an image already in the project, a character) | no | routed to `ui_automation` (`nano3` 16:9 2K was also live-verified on direct `ogiZ0b` in the #1922 measurement, but routing keeps the conservative single-shape rule) |
+| Text-to-image, model `nano2-lite` (`HARBOR_SEAL`) or `nano3` (`BELUGA_THINKING_MED`), 9:16 aspect (the CLI default; the MCP image tool defaults to 1:1, so an MCP call goes direct only with `aspect="9:16"`), count 1, no reference, no character | yes | one live generation each on direct `ogiZ0b` (768x1376 for `HARBOR_SEAL`, 1530x2720 for `BELUGA_THINKING_MED`), with each model name sent in the measured request and an image returned; for `HARBOR_SEAL` the spike did not separately prove which model rendered it ([#1549](https://github.com/ffroliva/gflow-cli/issues/1549)), while the `BELUGA_THINKING_MED` image came back at its own larger size ([#1922](https://github.com/ffroliva/gflow-cli/issues/1922)) |
+| One image reference from another project with `nano2-lite` or `nano3`, 9:16, count 1 ([#1906](https://github.com/ffroliva/gflow-cli/issues/1906), [#1922](https://github.com/ffroliva/gflow-cli/issues/1922)) | yes | one live generation each from an image of another project, the reference visible in the result (`nano3` returned 1530x2720) |
+| One uncaptioned image already in the project with `nano2-lite` or `nano3`, 9:16, count 1 ([#2111](https://github.com/ffroliva/gflow-cli/issues/2111)) | yes | one live generation each with `nano2-lite` and `nano3`, the reference visible in the result |
+| Any other shape of `nano2-lite` or `nano3` (another aspect, count above 1, several references, a captioned image already in the project, a character) | no | routed to `ui_automation` (`nano3` 16:9 2K was also live-verified on direct `ogiZ0b` in the #1922 measurement, but routing keeps the conservative single-shape rule) |
 | Aspect 9:16, 16:9 | yes | live generations (768x1376, 1376x768) |
 | Aspect 1:1, 4:3, 3:4 | yes | captures of Flow's own submit |
 | Aspect 8:1, 4:1, 21:9, 3:2, 5:4, 1:8, 1:4, 2:3, 4:5 ([#1967](https://github.com/ffroliva/gflow-cli/issues/1967)) | no | wire codes unmeasured; routed to Flow's UI aspect dropdown |
@@ -48,10 +49,11 @@ Flow's own submit. Everything else is routed to `ui_automation` before the brows
 | A local `--ref` file | no | the UI path uploads it, headless when the files are its only reason ([BROWSER_MODES](BROWSER_MODES.md)) |
 | A `gflow run` row with a `"ref"` or a character | no | whether the reference can be sent direct is known only once the referenced image exists in the project, after the route is chosen |
 | An `@Name` mention of one character, with no other reference | yes | the name is matched (trimmed, case-insensitive) against the project read, then sent as a `--reference-entity` is; no match is `reference-not-found` (exit 32, nothing submitted); several matches go to the UI picker ([#1682](https://github.com/ffroliva/gflow-cli/issues/1682)) |
-| Any other model (`imagen4`) | no | wire name not captured |
+| `nano-pro`, `image4` (alias `imagen4`) | no | retired by Flow; refused before submit (exit 11, `charged: no`, #2068). `nano-pro` works with `--provider gemini`, which does not use this transport |
 | 2 to 4 distinct captioned image references with `nano2`, 9:16, count 1: images in the project with no local file kept, images from another project, or both ([#1906](https://github.com/ffroliva/gflow-cli/issues/1906)) | yes; with one from another project, only direct | Flow's own two-reference submit captured (one chip per image, a two-space text run between them); live generations with 2 references (both from another project, both in the project), 3 (mixed) and 4 (mixed, all in the project, all from another project), the references visible in the result. A request with several references that includes a local `--ref` file stays on the composer: the references were measured as catalogued media ids only. Counts and mixes between those points (for example 2 mixed, or 3 all in the project or all from another project) are allowed as interpolation between measured points, not each measured |
 | More than 4 references, several references with count above 1, another aspect or another model, the same reference twice, several characters, or a ref plus a character | no | not measured |
 | Agent-mode instructions, `--thinking-level`, or `--ui-mode agentic` | no | not captured |
+| `--resolution` (`1k`/`2k`, `nano3`, #1985) | no | not measured: the UI run carries it as `Z9cAtf` entry slot 17 (2 = 2K, 1 = 1K), but no direct body with it has been sent |
 
 ### Video (`YhhmEf`, `eb1hJf`) and upscale (`p0UkFb`)
 
@@ -76,7 +78,7 @@ Flow's own submit. Everything else is routed to `ui_automation` before the brows
 |---|---|---|
 | `image upscale --scale 2k` on flow.google.com | yes | the menu's captured request replayed with a freshly minted `IMAGE_GENERATION` token, 3/3 on each of two accounts, 0 credits ([spike script](../scripts/dev/spike_direct_image_upscale.py), #1592) |
 | The same request with no token (cookies and `at` only) | no | refused as `PUBLIC_ERROR_UNUSUAL_ACTIVITY` on both accounts |
-| `image upscale --scale 4k` | yes, by decision | not measured (Ultra only; may spend credits); resolution `2` is the value Flow's bundle maps to 4K. A request Flow refuses before upscaling anything falls back to the download menu |
+| `image upscale --scale 4k` / `--scale 8k` | yes | measured once on one Ultra account (2026-12-09, 0 credits; Ultra only; may spend credits); resolution `2` and `3` are the values Flow's bundle maps to 4K and 8K, and 8K is offered for Nano Banana 3 images. A request Flow refuses before upscaling anything falls back to the download menu |
 | `image layers` (`b7qELb`) on flow.google.com | yes | splits one image (local upload via `maseQ` or Flow media UUID) into full-canvas layers with a freshly minted `IMAGE_GENERATION` token, then fetches signed layer URLs via `as29s`; 0 Veo credits (paid Google AI plan required) |
 | `image svg` (`NY6MHc`) on flow.google.com | yes | generates a structured layered SVG (`SVG_EDITOR` applet context, `<g>` + `<text>` + aligned RGBA PNGs) from prompt + up to 14 combined images with a freshly minted `IMAGE_GENERATION` token; 0 Veo credits (paid Google AI plan required) |
 
@@ -91,8 +93,10 @@ HTTP 4xx) or a gRPC 3 refusal at either scale goes to the download menu, and gRP
 is a rate limit, not resent. Any other failure after the send (a lost reply, HTTP 5xx, a
 transient gRPC 13 or 14) is `charged: no`, `next_action: retry` at 2K and keeps `reconcile` at
 4K. The image's long edge is checked against the scale before it is saved: at least 2000 px for
-2K (the measured output of a 768x1376 image is 1536x2752) and more than 3000 px for the
-unmeasured 4K; a smaller image is a `WireFormatError`, not resent (#1894).
+2K (the measured output of a 768x1376 image is 1536x2752), at least 3000 px for 4K,
+and at least 6000 px for 8K (a 2048x2048 image measured 4096x4096 and 8192x8192; the 6000 px floor is
+extrapolated from that one run); a smaller image is a `WireFormatError`, not resent (#1894).
+The download-menu route applies the same size check before saving (#2130).
 
 ### Every request
 

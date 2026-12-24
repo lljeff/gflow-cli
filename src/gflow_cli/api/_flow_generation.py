@@ -30,6 +30,8 @@ from gflow_cli.api.dto import (
 from gflow_cli.api.image import IMAGES_MISSING_HINT, MODEL_LABELS
 from gflow_cli.api.model_catalog import warn_if_retiring
 from gflow_cli.api.recaptcha import TokenMinter
+from gflow_cli.api.submit_policy import mark_possibly_billed
+from gflow_cli.api.transports import EXPERIMENTAL_TRANSPORTS
 from gflow_cli.api.transports._common import (
     raise_if_migrated,
 )
@@ -44,6 +46,7 @@ from gflow_cli.api.video import (
 )
 from gflow_cli.errors import (
     CONTENT_SAFETY_REASONS,
+    ConfigurationError,
     ContentPolicyError,
     FlowApiError,
     FlowHostMigratedError,
@@ -52,11 +55,12 @@ from gflow_cli.errors import (
     TransportTimeoutError,
     WireFormatError,
 )
-from gflow_cli.paths import adjust_key_extension, looks_like_video
+from gflow_cli.paths import adjust_key_extension, ensure_output_parent, looks_like_video
 from gflow_cli.profile_store import PROFILE_DIR_PREFIX
+from gflow_cli.redaction import download_host
 from gflow_cli.services.image_usage import quota_reset_estimate
 from gflow_cli.services.model_catalog import resolve_local_catalog
-from gflow_cli.storage import AnyPath, storage_path, write_asset_async
+from gflow_cli.storage import AnyPath, is_cloud_path, storage_path, write_asset_async
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -119,6 +123,29 @@ def _dc_replace(obj: _DataclassT, /, **changes: Any) -> _DataclassT:
 # failure is not meaningfully delayed on its way to the user.
 _MIGRATION_RECHECK_BUDGET_S = 1.5
 _MIGRATION_RECHECK_POLL_S = 0.25
+
+
+def _refuse_unsent_resolution(transport: object, req: GenerateImageRequest) -> None:
+    """Exit 11 before any mint when an experimental transport would drop ``--resolution``.
+
+    Those transports send their own request body, which has no resolution slot, and select
+    nothing in Flow's settings pane, so the image would come back at whatever the pane holds
+    (#1985). The same check serves the CLI and the MCP queue, which both submit here.
+    """
+    name = getattr(transport, "name", None)
+    if req.resolution is not None and name in EXPERIMENTAL_TRANSPORTS:
+        raise ConfigurationError(
+            detail=(
+                f"--resolution {req.resolution.value} cannot be sent by the experimental "
+                f"{name!r} transport: its request carries no resolution and it does not "
+                "drive Flow's settings pane"
+            ),
+            remediation_hint=(
+                "Use the default transport (direct_http) or ui_automation, or drop --resolution."
+            ),
+            charged="no",
+            retryable=False,
+        )
 
 
 def _note_submit_attempted(
@@ -210,7 +237,7 @@ def _strip_query(url: str) -> str:
     parts = urlsplit(url)
     # An ``/asb/<token>`` path is itself the capability to fetch the image: keep it out too.
     path = "/asb/<redacted>" if parts.path.startswith("/asb/") else parts.path
-    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], path, "", ""))
 
 
 def _validate_fife_url(url: str) -> None:
@@ -230,9 +257,12 @@ def _validate_fife_url(url: str) -> None:
     ``flow-content.google``; the ``.google`` allowance is a small concession
     for any future CDN swap that stays inside Google's TLD.
     """
+    if "\\" in url:  # "/" to the browser: it would connect to another host than the one read here
+        msg = f"Refusing download URL with a backslash, host {download_host(url)!r}"
+        raise ValueError(msg)
     parts = urlsplit(url)
     if parts.scheme != "https":
-        msg = f"Refusing non-HTTPS download URL: scheme={parts.scheme!r}"
+        msg = f"Refusing non-HTTPS download URL: scheme={parts.scheme!r} host={parts.hostname!r}"
         raise ValueError(msg)
     host = parts.hostname or ""
     # flow.google.com: agent-only image tiles serve from an opaque /asb/ URL there (2026-10-04).
@@ -264,9 +294,34 @@ def _validate_fife_final_url(url: str) -> None:
     try:
         _validate_fife_url(url)
     except ValueError:
-        parts = urlsplit(url)
-        msg = f"Refusing image download redirected to {parts.scheme}://{parts.hostname!r}"
+        msg = f"Refusing image download redirected to {download_host(url)!r}"
         raise ValueError(msg) from None
+
+
+def _guard_image_download(check: Callable[[str], None], url: str) -> None:
+    """Run a host check on ``url``; its refusal becomes a typed error, because Flow has made
+    the image and only the copy failed."""
+    try:
+        check(url)
+    except ValueError as exc:
+        # No path: on an unknown host it can carry the token, and users post this error.
+        reason = str(exc)
+        try:
+            parts = urlsplit(url.replace("\\", "/"))  # as the browser reads it
+            route = f"{parts.scheme}://{parts.hostname or ''}"
+        except ValueError:  # urlsplit's own message can quote credentials
+            route, reason = "", "The link is malformed."
+        raise WireFormatError(
+            detail=f"Flow made the image, but gflow did not download it. {reason}",
+            route=route,
+            remediation_hint=(
+                "The image is in your Flow project; save it from there. Generating again makes a "
+                "new one. Report this error at "
+                "https://github.com/ffroliva/gflow-cli/issues so it can be checked and allowed."
+            ),
+            charged="maybe",
+            next_action="reconcile",
+        ) from None  # the cause can quote credentials, and the worker logs it
 
 
 def _keep_headless_fallback(
@@ -372,7 +427,13 @@ class GenerationSurface(WorkspaceSurface):
         out_path.write_bytes(await resp.body())
         return out_path
 
-    async def download_image(self, image: GeneratedImage, out_path: Path) -> AnyPath:
+    async def download_image(
+        self,
+        image: GeneratedImage,
+        out_path: Path,
+        *,
+        output_root: Path | None = None,
+    ) -> AnyPath:
         """Download a generated image's signed ``fifeUrl`` to local disk or cloud storage.
 
         Distinct from :meth:`download`: ``fifeUrl`` is already a fully
@@ -390,10 +451,11 @@ class GenerationSurface(WorkspaceSurface):
 
         Raises:
             FlowApiError: when the CDN responds with a 4xx/5xx status.
-            ValueError: when ``image.fife_url`` is not an HTTPS URL on a
-                trusted Google host (SSRF guard).
+            NetworkError: when the connection fails on every attempt.
+            WireFormatError: when ``image.fife_url``, or the URL it redirects to,
+                is not an HTTPS URL on a trusted Google host (SSRF guard).
         """
-        _validate_fife_url(image.fife_url)
+        _guard_image_download(_validate_fife_url, image.fife_url)
         # Strip query string before logging — signed CDN URLs carry
         # bearer-style tokens (Signature=, Expires=) that must not
         # leak via str(exc) or log lines. See docs/SECURITY.md.
@@ -412,7 +474,20 @@ class GenerationSurface(WorkspaceSurface):
             # The image exists and spent quota: a re-run spends it again (#941).
             exc.retryable = False
             raise
-        _validate_fife_final_url(str(resp.url))
+        except retryable_engine_errors() as exc:
+            raise NetworkError(
+                detail=(
+                    "Flow made the image, but the connection failed on every download attempt "
+                    f"({type(exc).__name__})"
+                ),
+                route=route,
+                retryable=False,
+                remediation_hint=(
+                    "The image is in your Flow project; save it from there. "
+                    "Generating again makes a new one."
+                ),
+            ) from None  # the engine's message quotes the signed link, and the worker logs it
+        _guard_image_download(_validate_fife_final_url, str(resp.url))
         if resp.status >= 400:
             _raise_for_non_retryable(resp, await resp.text(), route=route)
         body = await resp.body()
@@ -450,6 +525,26 @@ class GenerationSurface(WorkspaceSurface):
         # Issue #96: detect actual format from in-memory bytes and correct the
         # suffix before writing — avoids post-write rename (unsupported on cloud).
         target = adjust_key_extension(target, body)
+        if output_root is not None and not is_cloud_path(target):
+            # Re-verify confinement after suffix correction and network wait (#2066).
+            try:
+                ensure_output_parent(target, output_root=output_root)
+            except ConfigurationError as exc:
+                exc.next_action = "reconcile"  # generated already: a rerun bills again
+                mark_possibly_billed(exc)
+                raise
+            except OSError as exc:
+                raise ConfigurationError(
+                    detail=(
+                        f"Could not write the output file ({exc.strerror or type(exc).__name__})"
+                    ),
+                    remediation_hint=(
+                        "Point --out (or GFLOW_CLI_OUTPUT_DIR / GFLOW_CLI_STORAGE_URI) at a "
+                        "location this process can write. The asset is still in the Flow project."
+                    ),
+                    charged="maybe",
+                    next_action="reconcile",
+                ) from exc
         await write_asset_async(target, body)
         return target
 
@@ -673,6 +768,7 @@ class GenerationSurface(WorkspaceSurface):
         warn_if_retiring(
             req.model, today=_today(), resolution=resolve_local_catalog(self.profile_dir)
         )
+        _refuse_unsent_resolution(self.transport, req)
         page_owned_fn = getattr(self.transport, "uses_page_owned_image_recaptcha", None)
         page_owned = callable(page_owned_fn) and bool(page_owned_fn())
         if page_owned:

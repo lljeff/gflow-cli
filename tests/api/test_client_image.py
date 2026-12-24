@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import traceback
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,9 +26,16 @@ import pytest
 import structlog
 
 from gflow_cli import telemetry
+from gflow_cli.api._flow_generation import (
+    _strip_query,
+    _validate_fife_final_url,
+    _validate_fife_url,
+)
 from gflow_cli.api.client import FlowApiClient, FlowApiError
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.image import Aspect, GenerateImageRequest
+from gflow_cli.api.transports._ui_common import _is_allowed_download_host
+from gflow_cli.api.transports.direct_http._image_layers import _validate_cdn_url
 from gflow_cli.config import Settings
 from gflow_cli.errors import ContentPolicyError, GFlowError, WafRejectionError, WireFormatError
 
@@ -406,6 +414,43 @@ class TestDownloadImage:
             await client.download_image(_make_image(), tmp_path / "out.png")
         assert is_retryable(caught.value) is False
 
+    @pytest.mark.parametrize("error_name", ["Error", "TimeoutError"])
+    async def test_a_lost_connection_is_a_typed_error_without_the_signed_link(
+        self,
+        client: FlowApiClient,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        error_name: str,
+    ) -> None:
+        """#2271: the engine quotes the requested URL, and its Signature is a credential."""
+        import traceback
+
+        import playwright.async_api as engine
+
+        from gflow_cli.api import _retry
+        from gflow_cli.errors import NetworkError
+
+        make = _retry._make_retrying
+        monkeypatch.setattr(
+            _retry, "_make_retrying", lambda **kw: make(wait_seconds=lambda _state: 0.0, **kw)
+        )
+        lost = getattr(engine, error_name)(
+            "APIRequestContext.get: read ECONNRESET\n  GET https://x/y?Signature=SECRET"
+        )
+        client._page.request.get = AsyncMock(side_effect=lost)
+
+        with pytest.raises(NetworkError) as caught:
+            await client.download_image(_make_image(), tmp_path / "out.png")
+
+        details = caught.value.to_problem_details()
+        assert details["charged"] == "maybe"
+        assert details["next_action"] == "reconcile"
+        assert error_name in details["detail"]
+        assert "try again" not in details["remediation"]
+        shown = "".join(traceback.format_exception(caught.value)) + str(details)
+        assert "Signature" not in shown
+        assert client._page.request.get.await_count == _retry.MAX_ATTEMPTS
+
     async def test_download_image_writes_bytes_to_path(
         self, client: FlowApiClient, tmp_path: Path
     ) -> None:
@@ -574,11 +619,11 @@ class TestDownloadImage:
         self, client: FlowApiClient, tmp_path: Path, bad_url: str
     ) -> None:
         """SSRF guard: any URL that is not HTTPS-on-Google must raise
-        ValueError BEFORE any network call is attempted."""
+        WireFormatError BEFORE any network call is attempted."""
         get_mock = AsyncMock()
         client._page.request.get = get_mock
 
-        with pytest.raises(ValueError):
+        with pytest.raises(WireFormatError):
             await client.download_image(_make_image(fife_url=bad_url), tmp_path / "out.png")
 
         # Crucially, no request was issued — the guard fires pre-flight.
@@ -670,6 +715,76 @@ class TestDownloadImage:
         assert result == local_target
         assert captured["storage_uri"] == "s3://bucket/prefix/"
         assert captured["key"] == "images/2026-05-28/abc_1.png"
+
+    @pytest.mark.parametrize("target_name", ["img.png", "img_1.png"])
+    async def test_download_image_rejects_escaping_symlink_after_extension_correction(
+        self, client: FlowApiClient, tmp_path: Path, target_name: str
+    ) -> None:
+        """#2066: symlinked corrected extension (.jpg) cannot escape ``output_root``."""
+        from gflow_cli.errors import ConfigurationError
+
+        out_root = tmp_path / "out"
+        out_root.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        jpg_name = f"{Path(target_name).stem}.jpg"
+        try:
+            (out_root / jpg_name).symlink_to(outside / jpg_name)
+        except OSError:
+            pytest.skip("symlinks are not permitted here")
+
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 32
+
+        async def fake_request_get(url, **kwargs):
+            resp = MagicMock()
+            resp.url = url
+            resp.status = 200
+            resp.body = AsyncMock(return_value=jpeg_bytes)
+            return resp
+
+        client._page.request.get = AsyncMock(side_effect=fake_request_get)
+        with pytest.raises(
+            ConfigurationError, match="outside the configured output directory"
+        ) as caught:
+            await client.download_image(_make_image(), out_root / target_name, output_root=out_root)
+        assert caught.value.charged == "maybe"
+        assert not (outside / jpg_name).exists()
+
+    @pytest.mark.parametrize("confinement", [False, True], ids=["oserror", "confinement"])
+    async def test_download_image_normalizes_ensure_output_parent_oserror(
+        self,
+        client: FlowApiClient,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        confinement: bool,
+    ) -> None:
+        """CodeRabbit #2177: OSError from ensure_output_parent keeps billed ConfigurationError."""
+        from gflow_cli.errors import ConfigurationError
+
+        out_root = tmp_path / "out"
+        out_root.mkdir()
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+        async def fake_request_get(url, **kwargs):
+            resp = MagicMock()
+            resp.url = url
+            resp.status = 200
+            resp.body = AsyncMock(return_value=png_bytes)
+            return resp
+
+        def boom(*_args: Any, **_kwargs: Any) -> Path:
+            if confinement:
+                raise ConfigurationError(detail="escaped", next_action="fix_input")
+            raise PermissionError(13, "Permission denied")
+
+        client._page.request.get = AsyncMock(side_effect=fake_request_get)
+        monkeypatch.setattr("gflow_cli.api._flow_generation.ensure_output_parent", boom)
+
+        expected = "escaped" if confinement else "Could not write the output file"
+        with pytest.raises(ConfigurationError, match=expected) as caught:
+            await client.download_image(_make_image(), out_root / "img.png", output_root=out_root)
+        assert caught.value.charged == "maybe"
+        assert caught.value.resolved_next_action() == "reconcile"
 
 
 class TestSpecC2TokenReMint:
@@ -998,7 +1113,7 @@ class TestDownloadImageHosts:
         self, client: FlowApiClient, tmp_path: Path, bad_url: str
     ) -> None:
         get_mock = self._serve(client)
-        with pytest.raises(ValueError):
+        with pytest.raises(WireFormatError):
             await client.download_image(_make_image(fife_url=bad_url), tmp_path / "out.png")
         get_mock.assert_not_called()
 
@@ -1011,11 +1126,84 @@ class TestDownloadImageHosts:
     ) -> None:
         self._serve(client, final_url=landed_on)
         out = tmp_path / "out.png"
-        with pytest.raises(ValueError, match="redirected"):
+        with pytest.raises(WireFormatError, match="redirected"):
             await client.download_image(
                 _make_image(fife_url="https://flow.google.com/asb/opaque=s0"), out
             )
         assert not out.exists()
+
+    async def test_a_refused_host_is_named_without_the_signed_url(
+        self, client: FlowApiClient, tmp_path: Path
+    ) -> None:
+        url = "https://images.example.com/asb/SECRET?Signature=SECRET"
+        with pytest.raises(WireFormatError) as caught:
+            await client.download_image(_make_image(fife_url=url), tmp_path / "out.png")
+        report = str(caught.value.to_problem_details())
+        assert "images.example.com" in report
+        assert "SECRET" not in report
+        assert (caught.value.charged, caught.value.next_action) == ("maybe", "reconcile")
+
+    async def test_a_refused_http_link_names_its_host(
+        self, client: FlowApiClient, tmp_path: Path
+    ) -> None:
+        url = "http://images.example.com/a"
+        with pytest.raises(WireFormatError, match=r"images\.example\.com"):
+            await client.download_image(_make_image(fife_url=url), tmp_path / "out.png")
+
+    @pytest.mark.parametrize("check", [_validate_fife_final_url, _validate_cdn_url])
+    @pytest.mark.parametrize(
+        "url", ["https://u:SECRET@\u2100.com/x", "https://lh3.google.com\\asb\\SECRET"]
+    )
+    def test_a_refusal_does_not_quote_the_link(self, check: Any, url: str) -> None:
+        with pytest.raises((ValueError, WireFormatError), match="(?i)refusing") as caught:
+            check(url)
+        assert "secret" not in "".join(traceback.format_exception(caught.value, limit=0)).lower()
+
+    def test_a_reported_route_has_no_credentials(self) -> None:
+        url = "https://u:SECRET@flow-content.google/image/x?sig=1"
+        assert _strip_query(url) == "https://flow-content.google/image/x"
+
+    @pytest.mark.parametrize("disguise", ["\\.google", "\\@flow-content.google"])
+    def test_a_backslash_does_not_pass_off_another_host_as_google(self, disguise: str) -> None:
+        """Python reads a Google host in these; the browser connects to 127.0.0.1."""
+        url = f"https://127.0.0.1{disguise}/x"
+        assert not _is_allowed_download_host(url)
+        with pytest.raises(ValueError, match=r"backslash.*127\.0\.0\.1"):
+            _validate_fife_url(url)
+        with pytest.raises(WireFormatError, match=r"127\.0\.0\.1"):
+            _validate_cdn_url(url)
+        with pytest.raises(ValueError, match=r"127\.0\.0\.1"):
+            _validate_fife_final_url(url)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://[bad/asb/SECRET?sig=SECRET",
+            "https://u:SECRET@\u2100.com/x",
+            "https://lh3.google.com\\asb\\SECRET",
+            "http://lh3.google.com\\asb\\SECRET",
+        ],
+    )
+    async def test_a_strange_image_link_is_a_typed_error_without_its_secrets(
+        self, client: FlowApiClient, tmp_path: Path, url: str
+    ) -> None:
+        with pytest.raises(WireFormatError) as caught:
+            await client.download_image(_make_image(fife_url=url), tmp_path / "out.png")
+        # The chain too: the worker logs it.
+        chain = "".join(traceback.format_exception(caught.value, limit=0))
+        assert "secret" not in f"{chain} {caught.value.to_problem_details()}".lower()
+        assert (caught.value.charged, caught.value.next_action) == ("maybe", "reconcile")
+
+    async def test_a_refused_url_is_reported_without_its_path(
+        self, client: FlowApiClient, tmp_path: Path
+    ) -> None:
+        """A path can carry the token too, and the hint asks users to post the error."""
+        url = "https://lh3.googleusercontent.com/gg-dl/SECRETTOKEN?sig=x"
+        with pytest.raises(WireFormatError) as caught:
+            await client.download_image(_make_image(fife_url=url), tmp_path / "out.png")
+        report = f"{caught.value} {caught.value.to_problem_details()}"
+        assert "SECRETTOKEN" not in report + caught.value.route
+        assert caught.value.route == "https://lh3.googleusercontent.com"
 
     async def test_an_lh3_asb_status_reply_url_is_accepted(
         self, client: FlowApiClient, tmp_path: Path
@@ -1043,7 +1231,7 @@ class TestDownloadImageHosts:
         self, client: FlowApiClient, tmp_path: Path, bad_url: str
     ) -> None:
         get_mock = self._serve(client)
-        with pytest.raises(ValueError):
+        with pytest.raises(WireFormatError):
             await client.download_image(_make_image(fife_url=bad_url), tmp_path / "out.png")
         get_mock.assert_not_called()
 

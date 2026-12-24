@@ -121,6 +121,43 @@ class TestRecordLocalFile:
         assert after is not None
         assert [f.path for f in after.local_files].count(written) == 1
 
+    def test_same_hash_paths_remain_active(self, catalog: Path, tmp_path: Path) -> None:
+        asset = resolve_asset("vid-media-alice-0", profile="alice", route=_ROUTE)
+        paths = [tmp_path / "original.mp4", tmp_path / "copy.mp4"]
+        for path in paths:
+            path.write_bytes(MP4)
+            record_local_file(asset, path, len(MP4))
+        with DataStore.open(catalog) as store:
+            after = DataRepository(store).get_asset_by_flow_media_id("alice", "vid-media-alice-0")
+        assert after is not None
+        assert {f.path for f in after.local_files} == set(paths)
+
+    def test_new_path_supersedes_earlier_local_file_rows(
+        self, catalog: Path, tmp_path: Path
+    ) -> None:
+        """#2060: recovering a newer clip path supersedes earlier local_files rows."""
+        asset = resolve_asset("vid-media-alice-0", profile="alice", route=_ROUTE)
+        first = tmp_path / "vid-media-alice-0.mp4"
+        first.write_bytes(MP4)
+        record_local_file(asset, first, len(MP4))
+
+        newer_bytes = MP4 + b"-edited"
+        second = tmp_path / "vid-media-alice-0_wf2.mp4"
+        second.write_bytes(newer_bytes)
+        record_local_file(asset, second, len(newer_bytes))
+
+        with DataStore.open(catalog) as store:
+            after = DataRepository(store).get_asset_by_flow_media_id("alice", "vid-media-alice-0")
+            rows = store.conn.execute(
+                "SELECT path, superseded_at FROM local_files WHERE asset_id = ? ORDER BY path",
+                (asset.id,),
+            ).fetchall()
+        assert after is not None
+        assert [f.path for f in after.local_files] == [second]
+        by_path = {Path(r["path"]): r["superseded_at"] for r in rows}
+        assert by_path[first] is not None
+        assert by_path[second] is None
+
 
 class TestSettleOnRecovery:
     # Every non-terminal status the recorder writes: a timed-out variant is PENDING (#2034).
@@ -146,6 +183,193 @@ class TestSettleOnRecovery:
         assert asset.status == "MEDIA_GENERATION_STATUS_SUCCESSFUL"
         assert operation is not None
         assert operation.status.value == "succeeded"
+
+    @pytest.mark.asyncio
+    async def test_a_killed_edit_is_not_settled_when_flow_serves_an_older_version_2066(
+        self, catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#2066: a killed uncatalogued edit stays STARTED when Flow serves the source."""
+        from gflow_cli.api.transports.migrated_recover import RecoveredClip
+        from gflow_cli.api.video import EditVideoRequest, VideoStarted
+        from gflow_cli.data.recorder import OperationRecorder
+
+        media_id = "00000000-0000-0000-0000-000000000001"
+        with DataStore.open(catalog) as store:
+            recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+            recorder.record_started_video(
+                profile_name="alice",
+                profile_dir=tmp_path / "profile_alice",
+                request=EditVideoRequest(prompt="sunny sky", source_media_id=media_id),
+                started=VideoStarted(
+                    media_id=media_id,
+                    project_id="flow-proj-alice-000",
+                    flow_operation_id="wf-edit-new",
+                    workflow_id="wf-edit-new",
+                ),
+            )
+
+        written = tmp_path / "out" / f"{media_id}.mp4"
+        written.parent.mkdir(parents=True)
+        written.write_bytes(MP4)
+
+        async def _serve_source(_page: Any, **kwargs: Any) -> RecoveredClip:
+            return RecoveredClip(
+                media_id=kwargs["media_id"],
+                workflow_id="wf-source-old",
+                path=written,
+                bytes=len(MP4),
+            )
+
+        monkeypatch.setattr("gflow_cli.services.media_recovery._session_dir", lambda _n: tmp_path)
+        monkeypatch.setattr("gflow_cli.api.client.FlowApiClient", _Client)
+        monkeypatch.setattr("gflow_cli.api.transports.migrated_recover.recover_clip", _serve_source)
+
+        await download_media(media_id=media_id, profile="alice", out_dir=tmp_path / "out")
+
+        with DataStore.open(catalog) as store:
+            repo = DataRepository(store)
+            after = repo.get_asset_by_flow_media_id("alice", media_id)
+            operation = repo.get_operation_for_output_asset("alice", media_id, None)
+        assert after is not None
+        assert written in [f.path for f in after.local_files]
+        assert operation is not None
+        assert operation.status.value == "started"
+        assert operation.completed_at is None
+
+    @pytest.mark.asyncio
+    async def test_a_killed_edit_is_settled_when_flow_serves_its_version_2066(
+        self, catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#2066: when Flow serves the edit's own workflow version, the STARTED edit settles."""
+        from gflow_cli.api.transports.migrated_recover import RecoveredClip
+        from gflow_cli.api.video import EditVideoRequest, VideoStarted
+        from gflow_cli.data.recorder import OperationRecorder
+
+        media_id = "00000000-0000-0000-0000-000000000002"
+        with DataStore.open(catalog) as store:
+            recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+            recorder.record_started_video(
+                profile_name="alice",
+                profile_dir=tmp_path / "profile_alice",
+                request=EditVideoRequest(prompt="sunny sky", source_media_id=media_id),
+                started=VideoStarted(
+                    media_id=media_id,
+                    project_id="flow-proj-alice-000",
+                    flow_operation_id="wf-edit-done",
+                    workflow_id="wf-edit-done",
+                ),
+            )
+
+        written = tmp_path / "out" / f"{media_id}.mp4"
+        written.parent.mkdir(parents=True)
+        written.write_bytes(MP4)
+
+        async def _serve_edit(_page: Any, **kwargs: Any) -> RecoveredClip:
+            return RecoveredClip(
+                media_id=kwargs["media_id"],
+                workflow_id="wf-edit-done",
+                path=written,
+                bytes=len(MP4),
+            )
+
+        monkeypatch.setattr("gflow_cli.services.media_recovery._session_dir", lambda _n: tmp_path)
+        monkeypatch.setattr("gflow_cli.api.client.FlowApiClient", _Client)
+        monkeypatch.setattr("gflow_cli.api.transports.migrated_recover.recover_clip", _serve_edit)
+
+        await download_media(media_id=media_id, profile="alice", out_dir=tmp_path / "out")
+
+        with DataStore.open(catalog) as store:
+            operation = DataRepository(store).get_operation_for_output_asset(
+                "alice", media_id, None
+            )
+        assert operation is not None
+        assert operation.status.value == "succeeded"
+        assert operation.completed_at is not None
+
+    def test_an_edit_without_a_matching_version_stays_started_2066(
+        self, catalog: Path, tmp_path: Path
+    ) -> None:
+        """#2066: without a served workflow matching the edit, record_local_file does not settle."""
+        from gflow_cli.api.video import EditVideoRequest, VideoStarted
+        from gflow_cli.data.recorder import OperationRecorder
+
+        media_id = "00000000-0000-0000-0000-000000000003"
+        with DataStore.open(catalog) as store:
+            recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+            recorder.record_started_video(
+                profile_name="alice",
+                profile_dir=tmp_path / "profile_alice",
+                request=EditVideoRequest(prompt="sunny sky", source_media_id=media_id),
+                started=VideoStarted(
+                    media_id=media_id,
+                    project_id="flow-proj-alice-000",
+                    flow_operation_id="wf-edit-1",
+                    workflow_id="wf-edit-1",
+                ),
+            )
+        clip = tmp_path / "clip.mp4"
+        clip.write_bytes(MP4)
+
+        record_local_file(resolve_asset(media_id, profile="alice", route=_ROUTE), clip, len(MP4))
+
+        with DataStore.open(catalog) as store:
+            operation = DataRepository(store).get_operation_for_output_asset(
+                "alice", media_id, None
+            )
+        assert operation is not None
+        assert operation.status.value == "started"
+
+    @pytest.mark.asyncio
+    async def test_a_killed_t2v_still_settles_when_flow_serves_an_edited_workflow_2066(
+        self, catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#2066: the version check applies to edits only; a t2v at w1 settles if Flow serves w2."""
+        from gflow_cli.api.transports.migrated_recover import RecoveredClip
+        from gflow_cli.api.video import Aspect, GenerateVideoRequest, Mode, VideoStarted
+        from gflow_cli.data.recorder import OperationRecorder
+
+        media_id = "00000000-0000-0000-0000-000000000004"
+        with DataStore.open(catalog) as store:
+            recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+            recorder.record_started_video(
+                profile_name="alice",
+                profile_dir=tmp_path / "profile_alice",
+                request=GenerateVideoRequest(
+                    prompt="ocean", mode=Mode.T2V, aspect=Aspect.LANDSCAPE
+                ),
+                started=VideoStarted(
+                    media_id=media_id,
+                    project_id="flow-proj-alice-000",
+                    flow_operation_id="w1",
+                    workflow_id="w1",
+                ),
+            )
+
+        written = tmp_path / "out" / f"{media_id}.mp4"
+        written.parent.mkdir(parents=True)
+        written.write_bytes(MP4)
+
+        async def _serve_edited(_page: Any, **kwargs: Any) -> RecoveredClip:
+            return RecoveredClip(
+                media_id=kwargs["media_id"],
+                workflow_id="w2",
+                path=written,
+                bytes=len(MP4),
+            )
+
+        monkeypatch.setattr("gflow_cli.services.media_recovery._session_dir", lambda _n: tmp_path)
+        monkeypatch.setattr("gflow_cli.api.client.FlowApiClient", _Client)
+        monkeypatch.setattr("gflow_cli.api.transports.migrated_recover.recover_clip", _serve_edited)
+
+        await download_media(media_id=media_id, profile="alice", out_dir=tmp_path / "out")
+
+        with DataStore.open(catalog) as store:
+            operation = DataRepository(store).get_operation_for_output_asset(
+                "alice", media_id, None
+            )
+        assert operation is not None
+        assert operation.status.value == "succeeded"
+        assert operation.completed_at is not None
 
 
 class TestDownloadMedia:

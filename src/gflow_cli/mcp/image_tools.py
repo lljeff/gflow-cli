@@ -14,12 +14,10 @@ from pydantic import Field
 from gflow_cli._cli_helpers import default_project
 from gflow_cli.mcp import tools as common
 from gflow_cli.mcp.gemini_image_tools import generate_gemini_image
-from gflow_cli.mcp.generation_params import BrowserVisibilityParam
+from gflow_cli.mcp.generation_params import BrowserVisibilityParam, checked_prompt_files
 from gflow_cli.mcp.generation_params import adapt_tools as _adapt_tools
 from gflow_cli.mcp.generation_params import bad_param as _bad_param
-from gflow_cli.mcp.generation_params import (
-    validate_image_ui_and_thinking as _validate_image_ui_and_thinking,
-)
+from gflow_cli.mcp.generation_params import validate_image_options as _validate_image_options
 from gflow_cli.mcp.out_file import OutFileParam
 from gflow_cli.mcp.server import server
 
@@ -71,8 +69,6 @@ def _image_reference_payload(
 def _optional_image_fields(
     *,
     instructions: list[str] | None,
-    ui_mode: str | None,
-    thinking_level: str | None,
     project: str | None,
     project_name: str | None,
     output: str | None,
@@ -83,10 +79,6 @@ def _optional_image_fields(
     fields: dict[str, Any] = {}
     if instructions:
         fields["instructions"] = list(instructions)
-    if ui_mode is not None:
-        fields["ui_mode"] = ui_mode
-    if thinking_level is not None:
-        fields["thinking_level"] = thinking_level
     if project is not None:
         fields["project_id"] = project
     if project_name is not None:
@@ -107,13 +99,13 @@ def _optional_image_fields(
     description=(
         "Generate an image using Google Flow's image models or the configured Gemini API key; "
         f"{_GEMINI_BILLING}. "
-        "With provider='gemini': nano2, nano2-lite, nano-pro or nano3 (not image4); a media id "
+        "With provider='gemini': nano2, nano2-lite, nano-pro or nano3; a media id "
         "of an earlier Gemini image edits it; the result has route 'api' and provider 'gemini'; "
         "after a partial run status is 'failed' and error.files lists the saved images, so do "
         "not request them again. The account, UUID and browser rules below are Flow's. "
         "Produces 1-4 images from a text prompt. out_file must resolve inside the configured "
         "output directory. Models: nano2 (Nano Banana 2.1, fast; 'nano2.1'), nano2-lite, "
-        "nano-pro (Nano Banana Pro), nano3 (Nano Banana 3), image4 (no longer in Flow's menu). "
+        "nano3 (Nano Banana 3); nano-pro only with provider='gemini'. "
         "Aspects: 1:1, 9:16, 16:9, 4:3, 3:4, plus 9 flow.google.com dropdown ratios "
         "(8:1, 4:1, 21:9, 3:2, 5:4, 1:8, 1:4, 2:3, 4:5; UI-routed). "
         "Prompt @AssetName mentions tag saved project characters/assets by name "
@@ -122,13 +114,16 @@ def _optional_image_fields(
         "docs/REFERENCE_STRATEGIES.md. "
         "On accounts served from flow.google.com, use an existing project and local "
         "reference files. The picker uses @Name or reference_entity_names to find characters. "
-        "Same-project catalogued UUIDs attach in place (#995); uncaptioned refs need direct HTTP "
-        "with nano2 at a classic aspect; UI refuses them. Other UUIDs can only go by id over HTTP: "
+        "Same-project catalogued UUIDs attach in place (#995); an uncaptioned one goes alone, "
+        "over direct HTTP (nano2 at a classic aspect, count 1-4; or nano2-lite/nano3 at "
+        "9:16, count 1, and no thinking_level or resolution); UI refuses them. "
+        "Other UUIDs can only go by id over HTTP: "
         "one with nano2 at one of the five classic aspects, or 2-4 with nano2 (captioned, "
         "in-project ones with no local file kept, 9:16, count 1), or one with "
-        "nano2-lite/nano-pro/nano3 at 9:16, count 1, never with a "
-        "thinking_level (#933, #1906, #1922; an unknown id is exit 32). Any other UUID, an entity "
-        "id with no name (not in reference_entity_names nor an @Name in the prompt), and image4 "
+        "nano2-lite/nano3 at 9:16, count 1, never with a "
+        "thinking_level or resolution (1k/2k, nano3 only, UI route; #933, #1906, #1922, #1985; "
+        "an unknown id is exit 32). Any other UUID, an entity "
+        "id with no name (not in reference_entity_names nor an @Name in the prompt) "
         "are not ported to it yet and fail before submit; retrying will not clear it. On an "
         "agent-only composer (#799) only text-to-image runs, so reference_images and character "
         "references fail there too. Measured shapes are sent over direct HTTP with a headless "
@@ -158,6 +153,7 @@ async def gflow_generate_image(
     instructions: list[str] | None = None,
     ui_mode: str | None = None,
     thinking_level: str | None = None,
+    resolution: str | None = None,
     out_file: OutFileParam = None,
     wait: _WaitParam = True,
     browser_visibility: BrowserVisibilityParam = None,
@@ -173,7 +169,8 @@ async def gflow_generate_image(
             referenceEntities / referenceImages, deduped against reference_images). Use
             ``@Name`` for a saved named asset; use ``reference_images`` for an arbitrary
             one-off image. See ``docs/REFERENCE_STRATEGIES.md``.
-        model: 'nano2' (Nano Banana 2.1; 'nano2.1'), 'nano2-lite', 'nano-pro', 'nano3', 'image4'.
+        model: 'nano2' (Nano Banana 2.1; 'nano2.1'), 'nano2-lite', 'nano3';
+            'nano-pro' only with provider 'gemini'.
         provider: ``flow`` (default) or ``gemini``, which bills the configured Gemini API key
             per call and refuses Flow-only parameters.
         aspect: '1:1', '9:16', '16:9', '4:3', '3:4', or flow.google.com dropdown ratios
@@ -218,6 +215,10 @@ async def gflow_generate_image(
         thinking_level: Optional image thinking level in Flow's settings pane —
             'low', 'medium', or 'high' (mirrors CLI ``--thinking-level``; omit
             to leave Flow's current setting untouched).
+        resolution: Optional '1k' or '2k' for model 'nano3' only (mirrors CLI ``--resolution``;
+            another model is refused before a browser opens; the pane default was 2K on the
+            measured account, and 2K and 1K draw different daily quotas); always takes the UI
+            route.
         out_file: Optional file to write, inside the configured output dir: a relative path
             is taken relative to it; an escape or a directory is refused (400 Invalid Output).
         wait: Block until the generation finishes (default) or run it in the background;
@@ -269,18 +270,19 @@ async def gflow_generate_image(
             instructions=instructions,
             ui_mode=ui_mode,
             thinking_level=thinking_level,
+            resolution=resolution,
             browser_visibility=browser_visibility,
             output_file=output,
             wait=wait,
             rate_limited=_rate_limited,
         )
 
-    ui_mode, thinking_level, ui_err = _validate_image_ui_and_thinking(ui_mode, thinking_level)
+    image_opts, ui_err = _validate_image_options(ui_mode, thinking_level, resolution, model)
     if ui_err is not None:
         return ui_err
 
     # Before the rate limiter: a refused tools item spends no token and no lookup (#1831).
-    adapted = _adapt_tools(tools, category="image")
+    adapted = _adapt_tools(tools, category="image", prompt=prompt)
     if isinstance(adapted, dict):
         return adapted
     tool_specs = adapted
@@ -315,10 +317,9 @@ async def gflow_generate_image(
         "count": count,
         "browser_visibility": browser_visibility,
     }
+    payload |= image_opts
     payload |= _optional_image_fields(
         instructions=instructions,
-        ui_mode=ui_mode,
-        thinking_level=thinking_level,
         project=project,
         project_name=project_name,
         output=output,
@@ -335,6 +336,7 @@ async def gflow_generate_image(
 
     if tool_specs:
         payload["tool_specs"] = list(tool_specs)
+        payload["prompt_files"] = checked_prompt_files(prompt, tool_specs)[0]
 
     result = await common._run_generation_task(
         profile=resolved_profile,

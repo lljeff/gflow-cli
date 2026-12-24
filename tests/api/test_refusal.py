@@ -22,6 +22,7 @@ from gflow_cli.errors import WafRejectionError, exit_code_for, is_retryable
         ("360p", "p0UkFb", "maybe", "wait"),  # not a valid scale: exercises the unmeasured fallback
         ("4k", "p0UkFb", "maybe", "reconcile"),
         ("4k", "SPrCad", "maybe", "reconcile"),
+        ("8k", "SPrCad", "maybe", "reconcile"),
         ("1080p", "jwpduf", "maybe", "reconcile"),
         ("720p", "jwpduf", "maybe", "reconcile"),
     ],
@@ -146,15 +147,31 @@ def test_a_refusal_beside_a_safety_frame_returns_the_policy_error_and_does_not_r
     from gflow_cli.api.transports._mc_refusal import _submit_refusal
     from gflow_cli.errors import CONTENT_SAFETY_REASONS, ContentPolicyError
 
-    safety = sorted(CONTENT_SAFETY_REASONS)[0]
-    frames = [
-        ["wrb.fr", "ogiZ0b", None, None, None, [7, None, [["t", [_UNUSUAL]]]]],
-        ["wrb.fr", "ogiZ0b", None, None, None, [3, None, [["t", [safety]]]]],
-    ]
+    for safety in sorted(CONTENT_SAFETY_REASONS):
+        frames = [
+            ["wrb.fr", "ogiZ0b", None, None, None, [7, None, [["t", [_UNUSUAL]]]]],
+            ["wrb.fr", "ogiZ0b", None, None, None, [3, None, [["t", [safety]]]]],
+        ]
 
+        err = _submit_refusal(")]}'\n\n1234\n" + json.dumps(frames), ("ogiZ0b",))
+
+        assert isinstance(err, ContentPolicyError), safety
+
+
+def test_submit_refusal_maps_ip_filter_to_content_policy_with_ip_hint() -> None:
+    import json
+
+    from gflow_cli.api.transports._mc_refusal import _submit_refusal
+    from gflow_cli.errors import ContentPolicyError
+
+    reason = "PUBLIC_ERROR_IMAGE_OUTPUT_IP_FILTER"
+    frames = [["wrb.fr", "ogiZ0b", None, None, None, [7, None, [["t", [reason]]]]]]
     err = _submit_refusal(")]}'\n\n1234\n" + json.dumps(frames), ("ogiZ0b",))
-
     assert isinstance(err, ContentPolicyError)
+    assert err.resolved_next_action() == "fix_input"
+    assert err.charged == "maybe"  # billing of an IP-filtered submit is unmeasured
+    assert reason in err.remediation_hint
+    assert "intellectual property" in err.remediation_hint.lower()
 
 
 # --- non-refusal upscale failures (#1571) --------------------------------------------
@@ -166,6 +183,7 @@ def test_a_refusal_beside_a_safety_frame_returns_the_policy_error_and_does_not_r
         ("1080p", {"charged": "no", "next_action": "retry"}),
         ("2K", {"charged": "no", "next_action": "retry"}),
         ("4k", {"charged": "maybe", "next_action": "reconcile"}),
+        ("8k", {"charged": "maybe", "next_action": "reconcile"}),
         ("720p", {"charged": "no", "next_action": "retry"}),
         ("270p", {"charged": "no", "next_action": "retry"}),
         ("360p", {}),  # not a valid scale: exercises the unmeasured fallback
@@ -184,3 +202,4 @@ def test_upscale_cost_note_claims_no_cost_only_for_measured_scales() -> None:
     assert upscale_cost_note("720p") == "it spends no credits"
     assert "not been measured" in upscale_cost_note("360p")
     assert "credit balance" in upscale_cost_note("4K")
+    assert "8K upscale may spend credits" in upscale_cost_note("8k")

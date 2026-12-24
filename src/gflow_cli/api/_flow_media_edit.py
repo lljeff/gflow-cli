@@ -37,7 +37,7 @@ from gflow_cli.api.image_upscale import (
     UpsampleImageRequest,
     build_upsample_image_body,
 )
-from gflow_cli.api.submit_policy import VisibilitySetting
+from gflow_cli.api.submit_policy import VisibilitySetting, mark_possibly_billed
 from gflow_cli.api.transports._common import raise_if_migrated
 from gflow_cli.api.transports.migrated_video_upscale import DEFAULT_VIDEO_SCALE
 from gflow_cli.api.video import (
@@ -54,7 +54,7 @@ from gflow_cli.errors import (
     WafRejectionError,
     WireFormatError,
 )
-from gflow_cli.paths import adjust_key_extension
+from gflow_cli.paths import adjust_key_extension, ensure_output_parent
 from gflow_cli.storage import AnyPath, write_asset_async
 
 if TYPE_CHECKING:
@@ -376,7 +376,7 @@ class MediaEditSurface(GenerationSurface):
         out_path: Path,
         recaptcha_action: str = "IMAGE_GENERATION",
     ) -> AnyPath:
-        """Upscale a platform-generated image to 2K/4K via Flow's ``upsampleImage``.
+        """Upscale a platform-generated image to 2K/4K/8K via Flow's ``upsampleImage``.
 
         reCAPTCHA-gated (a Bearer-only call is 403-walled — REST is not viable),
         so this mints a fresh single-use token, POSTs, and decodes the synchronous
@@ -445,9 +445,12 @@ class MediaEditSurface(GenerationSurface):
             # WAF/fingerprint block. Surface the distinct error (exit 22) so callers
             # can branch on "upgrade your plan" — and crucially, NEVER auto-retry it
             # (a retry only inflates per-profile WAF heat and never succeeds).
-            if target_resolution is TargetResolution.RES_4K:
+            if target_resolution is not TargetResolution.RES_2K:
                 raise UpscaleUnavailableError(
-                    detail=("4K upscale rejected (HTTP 403) — requires a Flow Ultra subscription"),
+                    detail=(
+                        f"{target_resolution.label} upscale rejected (HTTP 403) — "
+                        "requires a Flow Ultra subscription"
+                    ),
                     status=403,
                     instance=_make_instance(),
                     route="upsampleImage",
@@ -504,7 +507,7 @@ class MediaEditSurface(GenerationSurface):
             return False
         from gflow_cli.api.transports.direct_http._route import image_upscale_route
 
-        scale = "4k" if target_resolution is TargetResolution.RES_4K else "2k"
+        scale = target_resolution.label.lower()
         return image_upscale_route(scale) is Route.DIRECT
 
     async def _image_upscale_via_menu(
@@ -528,9 +531,10 @@ class MediaEditSurface(GenerationSurface):
     ) -> bytes:
         """``SPrCad`` through the refusal retry loop; its UI step is the download menu.
 
-        A request Flow refuses before upscaling anything (any 4K refusal, or gRPC 3) goes to
-        the menu, which reads what the account offers (4K direct is unmeasured); a 2K refused
-        with a named reason is final. An error from the retry loop's own menu step propagates.
+        A request Flow refuses before upscaling anything (any 4K or 8K refusal, or gRPC 3) goes
+        to the menu, which reads what the account offers (4K and 8K direct were measured once);
+        a 2K refused with a named reason is final. An error from the retry loop's own menu step
+        propagates.
         """
         from gflow_cli.api.transports.direct_http._image_upscale import (
             IMAGE_REFUSED_BEFORE_UPSCALE,
@@ -566,7 +570,7 @@ class MediaEditSurface(GenerationSurface):
             return await menu()
         except WafRejectionError as exc:
             if exc.next_action == "wait" and self.upscale_route is Route.DIRECT:
-                exc.remediation_hint = _image_refusal_hint(setting)
+                exc.remediation = _image_refusal_hint(setting)
             raise
 
     async def _relaunch_for_ui(self, setting: VisibilitySetting) -> None:
@@ -767,7 +771,7 @@ class MediaEditSurface(GenerationSurface):
         except WafRejectionError as exc:
             # A post-accept refusal reads reconcile; a refused menu keeps its own hint.
             if exc.next_action == "wait" and self.upscale_route is Route.DIRECT:
-                exc.remediation_hint = _video_refusal_hint(setting, source.scale)
+                exc.remediation = _video_refusal_hint(setting, source.scale)
             raise
 
     def _menu_setting(self, scale: str | None) -> VisibilitySetting:
@@ -790,6 +794,7 @@ class MediaEditSurface(GenerationSurface):
         duration: int | None = None,
         reference_images: tuple[Path, ...] = (),
         out_path: Path,
+        output_root: Path | None = None,
         on_started: ExtendStartedCallback | None = None,
         on_checkpoint: GenerationCheckpointObserver | None = None,
         poll_timeout_s: float = 900.0,
@@ -842,6 +847,28 @@ class MediaEditSurface(GenerationSurface):
             if outcome.video is None:
                 return outcome, None
             try:
+                if output_root is not None and not self.settings.storage_uri:
+                    # Re-verify staging confinement after extend finishes (#2066).
+                    try:
+                        ensure_output_parent(out_path, output_root=output_root)
+                    except ConfigurationError as exc:
+                        exc.next_action = "reconcile"  # extended already: a rerun bills again
+                        mark_possibly_billed(exc)
+                        raise
+                    except OSError as exc:
+                        raise ConfigurationError(
+                            detail=(
+                                "Could not write the output file "
+                                f"({exc.strerror or type(exc).__name__})"
+                            ),
+                            remediation_hint=(
+                                "Point --out (or GFLOW_CLI_OUTPUT_DIR / GFLOW_CLI_STORAGE_URI) "
+                                "at a location this process can write. "
+                                "The asset is still in the Flow project."
+                            ),
+                            charged="maybe",
+                            next_action="reconcile",
+                        ) from exc
                 target = self._write_target(out_path)
                 await write_asset_async(target, outcome.video)
             except Exception as exc:
@@ -857,7 +884,7 @@ class MediaEditSurface(GenerationSurface):
             if isinstance(exc, WafRejectionError) and self.headless:
                 # #1554: never retried here (the page may have sent a billed submit), but a
                 # headless page may score lower than a headed one, so say how to try that.
-                exc.remediation_hint += (
+                exc.remediation += (
                     " This run used a headless browser; a headed one may score higher: "
                     "retry with --browser-visibility headed (MCP browser_visibility='headed')."
                 )

@@ -24,8 +24,11 @@ from gflow_cli.api.submit_policy import note_finished as _note_finished
 from gflow_cli.api.transports._mc_common import (
     _CARET_TO_END_JS,
     ABORTED_BEFORE_SEND,
+    AGENT_COMPOSER_ERROR,
+    AGENT_COMPOSER_ERROR_POLL_S,
     COMPOSER,
     COMPOSER_CHIP_SELECTORS,
+    DIRECT_COMMAND_SUBMIT_RPC,
     IMAGE_REPLY_BUDGET_S,
     IMAGE_STATUS_RPC,
     IMAGE_STATUS_SUBMIT_RPC,
@@ -75,7 +78,7 @@ from gflow_cli.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 
     from playwright.async_api import Locator, Page
 
@@ -83,6 +86,9 @@ if TYPE_CHECKING:
     from gflow_cli.api.video import VideoStartedCallback
 
 log = structlog.get_logger(__name__)
+
+#: Ends the reply wait early: ``None`` when the page closed, else the error to raise.
+Ended = asyncio.Future["TransportTimeoutError | None"]
 
 #: At most this many ``Zzl0ze`` reads recover one run whose status replies are lost
 #: (#1484), the last read at the poll deadline included; each opens a second tab.
@@ -188,33 +194,127 @@ async def _raise_if_ended(
     route_error: asyncio.Future[Any],
     verdicts: _VerdictTracker,
     submit_left: asyncio.Event,
-    closed: asyncio.Future[None],
+    closed: Ended,
     outcomes: Sequence[asyncio.Future[Any]],
     *,
     accepted: Sequence[str] | None = None,
+    replied: Sequence[asyncio.Future[Any]] = (),
 ) -> None:
-    """:func:`_raise_if_refused`, then a page that closed before any of ``outcomes``."""
+    """:func:`_raise_if_refused`, then a page that closed before any of ``outcomes``, or a
+    composer that reported an error before any of ``outcomes`` or ``replied``."""
     await _raise_if_refused(route_error, verdicts, submit_left, accepted=accepted)
-    if closed.done() and not any(f.done() for f in outcomes):
+    if not closed.done() or any(f.done() for f in outcomes):
+        return
+    composer_error = closed.result()
+    if composer_error is None:
         raise _page_closed()
+    if not any(f.done() for f in replied):
+        raise composer_error
 
 
 def _is_image_submit(url: str) -> bool:
     return IMAGE_SUBMIT_RPC in url_rpcids(url)
 
 
+def _composer_error() -> TransportTimeoutError:
+    """Flow's agent composer showed its error row before a usable reply was seen (#2168).
+
+    Whether it billed is not known from the page, so the outcome stays the one a reply
+    timeout reports, without the wait."""
+    unknown = _outcome_unknown(
+        "migrated host: Flow's composer showed an error before gflow saw a usable reply "
+        "for this run"
+    )
+    unknown.next_action = "reconcile"
+    return unknown
+
+
+# Flow's composer card shows one response header, the latest run's. A row already visible
+# when the watch starts is the earlier run's: a visible row counts only after a poll has
+# seen the card without one, so an unchanged row Flow renders again is not taken for new.
+_COMPOSER_ERROR_ARM_JS = """sel => {
+  const shown = [...document.querySelectorAll(sel)].some(e => e.checkVisibility());
+  window.__gflowComposerErrorArmed = !shown;
+}"""
+
+_NEW_COMPOSER_ERROR_JS = """sel => {
+  const shown = [...document.querySelectorAll(sel)].some(e => e.checkVisibility());
+  if (window.__gflowComposerErrorArmed !== true) {
+    window.__gflowComposerErrorArmed = !shown;
+    return false;
+  }
+  return shown;
+}"""
+
+
+async def _poll_composer_error(
+    page: Page, ended: Ended, lost: Callable[[], bool] = lambda: False
+) -> None:
+    """Set ``ended`` to :func:`_composer_error` once this run's error row is visible.
+
+    If the page cannot be read, the watch stops and the reply wait continues as before."""
+    try:
+        while not ended.done():
+            await asyncio.sleep(AGENT_COMPOSER_ERROR_POLL_S)
+            if await page.evaluate(_NEW_COMPOSER_ERROR_JS, AGENT_COMPOSER_ERROR):
+                if not ended.done() and not lost():
+                    log.warning("migrated.composer_error_row")
+                    ended.set_result(_composer_error())
+                return
+    except Exception as exc:  # noqa: BLE001 - the reply wait still bounds the run
+        log.debug("migrated.composer_error_watch_failed", error=type(exc).__name__)
+
+
+@contextlib.asynccontextmanager
+async def _closed_or_composer_error(
+    page: Page,
+    before_click: Callable[[], None] | None = None,
+    lost: Callable[[], bool] = lambda: False,
+    *,
+    watch: bool = True,
+) -> AsyncGenerator[Ended]:
+    """:func:`_closed_after_click`, whose future the composer's error row also sets (#2168).
+
+    Once ``lost()`` says a reply arrived with an unreadable body, the row is ignored: that
+    run may be billed, and a status reply can still deliver it.
+
+    ``watch=False`` leaves the row alone: a run of several images ends on its replies, as
+    a run of several clips does, because one row does not say the others will not arrive.
+
+    The card is read before ``before_click`` runs, so nothing is awaited between it and
+    the click. If the card cannot be read, the reply wait runs unwatched, as before. The
+    watch task is awaited on exit."""
+    if watch:
+        try:
+            await page.evaluate(_COMPOSER_ERROR_ARM_JS, AGENT_COMPOSER_ERROR)
+        except Exception as exc:  # noqa: BLE001 - without a first read the wait runs unwatched
+            log.debug("migrated.composer_error_watch_failed", error=type(exc).__name__)
+            watch = False
+    with _closed_after_click(page, before_click) as closed:
+        if not watch:
+            yield closed
+            return
+        poll = asyncio.get_running_loop().create_task(_poll_composer_error(page, closed, lost))
+        try:
+            yield closed
+        finally:
+            poll.cancel()
+            await asyncio.wait({poll})
+
+
 @contextlib.contextmanager
 def _closed_after_click(
     page: Page, before_click: Callable[[], None] | None = None
-) -> Generator[asyncio.Future[None]]:
+) -> Generator[Ended]:
     """Report a closed page inside as :func:`_page_closed`; any other failure travels
-    unchanged. Yields a future set by the page's ``close`` event: a click that lands
-    before the page closes raises nothing, and the reply wait would sit out its budget.
+    unchanged. Yields a future set by the page's ``close`` event (or, under
+    :func:`_closed_or_composer_error`, to the composer's error): a click that lands before the
+    page closes raises nothing, and the reply wait would sit out its budget.
 
     ``before_click`` runs on entry, the last step before gflow's own submit click."""
     if before_click is not None:
         before_click()
-    closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    closed: Ended = asyncio.get_running_loop().create_future()
 
     def on_close(*_: Any) -> None:
         if not closed.done():
@@ -298,7 +398,7 @@ def _unconfirmed(route_error: asyncio.Future[Any]) -> None:
     if route_error.done():
         recorded: GFlowError = route_error.result()
         recorded.charged, recorded.next_action, recorded.retryable = "maybe", "reconcile", False
-        recorded.remediation_hint = ABORT_UNCONFIRMED
+        recorded.remediation = ABORT_UNCONFIRMED
 
 
 def _aborted_before_send(problem: str, rpcid: str) -> WireFormatError:
@@ -340,9 +440,11 @@ def _image_request_listener(
     return on_request
 
 
-#: ``Z9cAtf`` / ``iFxMud`` (#1954): other accounts are still served ``ogiZ0b``, so the
-#: observer accepts both.
-_STATUS_IMAGE_RPCS = (IMAGE_STATUS_SUBMIT_RPC, IMAGE_STATUS_RPC)
+#: ``Z9cAtf`` / ``bOKtO`` / ``iFxMud`` (#1954, #2109): other accounts are still served
+#: ``ogiZ0b``, so the observer accepts both.
+_IMAGE_SUBMIT_WIRE_RPCS = frozenset((IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC))
+_STATUS_IMAGE_RPCS = (IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC, IMAGE_STATUS_RPC)
+_STATUS_IMAGE_RPC_SET = frozenset(_STATUS_IMAGE_RPCS)
 _ASB_URL = re.compile(r"https://lh3\.googleusercontent\.com/asb/[A-Za-z0-9_-]+")
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -482,11 +584,11 @@ def _status_records(
         for rpcid, payload in frames
         for image, project in _status_frame_images(payload, request)
     ]
-    for rpcid in (IMAGE_STATUS_SUBMIT_RPC, IMAGE_STATUS_RPC):
+    for rpcid in (IMAGE_STATUS_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC, IMAGE_STATUS_RPC):
         refusal = _submit_refusal(text, (rpcid,), generation_record_exempts=False)
         if refusal is None:
             continue
-        # An iFxMud refusal follows an accepted Z9cAtf submit; any status payload counts.
+        # An iFxMud refusal follows an accepted Z9cAtf/bOKtO submit; any status payload counts.
         if rpcid == IMAGE_STATUS_RPC or frames:
             mark_possibly_billed(refusal)
         raise refusal
@@ -503,9 +605,9 @@ def _public_reason(err: RpcError) -> str | None:
 def _refuses_submit(text: str) -> bool:
     """A submit reply that only refuses; it must not count as the accepted one (#2059)."""
     return any(
-        err.rpcid == IMAGE_STATUS_SUBMIT_RPC and _public_reason(err) for err in rpc_errors(text)
+        err.rpcid in _IMAGE_SUBMIT_WIRE_RPCS and _public_reason(err) for err in rpc_errors(text)
     ) and not any(
-        rpcid == IMAGE_STATUS_SUBMIT_RPC and payload is not None
+        rpcid in _IMAGE_SUBMIT_WIRE_RPCS and payload is not None
         for rpcid, payload in parse_frames(text)
     )
 
@@ -515,7 +617,7 @@ def _raise_unknown_submit_refusal(text: str) -> None:
     an accepted submit or with several submits, it does not: a later poll can carry the image."""
     for err in rpc_errors(text):
         reason = _public_reason(err)
-        if err.rpcid == IMAGE_STATUS_SUBMIT_RPC and reason:
+        if err.rpcid in _IMAGE_SUBMIT_WIRE_RPCS and reason:
             raise WireFormatError(
                 detail=f"Flow refused the image request: {reason} (gRPC {err.code})",
                 route=f"batchexecute:{err.rpcid}",
@@ -584,14 +686,16 @@ class _StatusWire:
     images: dict[str, GeneratedImage] = field(default_factory=dict[str, GeneratedImage])
 
     def on_request(self, raw_request: Any) -> None:
-        if not carries_rpc(raw_request, frozenset((IMAGE_STATUS_SUBMIT_RPC,))):
+        if not carries_rpc(raw_request, _IMAGE_SUBMIT_WIRE_RPCS):
             return
         self.submits += 1
         self.submit_seen.set()
-        problem = _status_submit_problem(request_body(raw_request), self.attached)
         # No route guard reads this body: judged here so the run does not wait for one.
         self.verdicts.judged(raw_request, aborted=False)
         self.submit_left.set()
+        if not carries_rpc(raw_request, frozenset((IMAGE_STATUS_SUBMIT_RPC,))):
+            return
+        problem = _status_submit_problem(request_body(raw_request), self.attached)
         if problem is not None:
             # Raised once the run settles, naming the finished media, as for an ogiZ0b
             # submit no guard saw.
@@ -604,7 +708,7 @@ class _StatusWire:
         image = record.image
         if image.media_name in self.known:
             return False
-        if record.rpcid == IMAGE_STATUS_SUBMIT_RPC or {image.workflow_id, image.media_name} & (
+        if record.rpcid in _IMAGE_SUBMIT_WIRE_RPCS or {image.workflow_id, image.media_name} & (
             self.submit_ids
         ):
             return True
@@ -636,11 +740,12 @@ class _StatusWire:
         if result.done() or self.body_lost.done() or not self.submit_seen.is_set():
             return
         rpcids = url_rpcids(str(getattr(response, "url", "")))
-        if not any(r in _STATUS_IMAGE_RPCS for r in rpcids):
+        if _STATUS_IMAGE_RPC_SET.isdisjoint(rpcids):
             return
+        is_submit_rpc = not _IMAGE_SUBMIT_WIRE_RPCS.isdisjoint(rpcids)
         status = int(getattr(response, "status", 0) or 0)
         if status != 200:  # noqa: PLR2004
-            if IMAGE_STATUS_SUBMIT_RPC in rpcids:  # the submit failed; a failed poll did not
+            if is_submit_rpc:  # the submit failed; a failed poll did not
                 result.set_exception(_failed_status_submit(status))
             return
         try:
@@ -657,10 +762,10 @@ class _StatusWire:
             if isinstance(exc, GFlowError):
                 self._mark_refusal_if_accepted(exc)
                 result.set_exception(exc)
-            elif IMAGE_STATUS_SUBMIT_RPC in rpcids:  # #1075: read the image off the grid
+            elif is_submit_rpc:  # #1075: read the image off the grid
                 self.body_lost.set_result(None)
             return  # an unreadable poll: a later status reply carries the image again
-        is_submit = IMAGE_STATUS_SUBMIT_RPC in rpcids and not _refuses_submit(text)
+        is_submit = is_submit_rpc and not _refuses_submit(text)
         self._take(records, _UUID_RE.findall(text) if is_submit else None)
         if len(self.images) >= self.request.count and not result.done():
             log.info("migrated.image_from_status_reply", count=len(self.images))
@@ -1118,7 +1223,9 @@ class SubmitObserveMixin(MentionMixin):
                 page, submit, disabled="migrated host: image submit stayed disabled (host=migrated)"
             )
             # #1761: from here on, Flow may have accepted the submit.
-            with _closed_after_click(page, before_click) as closed:
+            async with _closed_or_composer_error(
+                page, before_click, watch=request.count == 1
+            ) as closed:
                 await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
                 await _wait_for_outcome(
                     {result, body_lost, closed}, route_error, submit_left, IMAGE_REPLY_BUDGET_S
@@ -1131,6 +1238,7 @@ class SubmitObserveMixin(MentionMixin):
                     closed,
                     (result,),  # a lost body is no reply: a closed page still ends the run
                     accepted=_accepted(result, _image_ids),
+                    replied=(body_lost,),  # but a composer error does not
                 )
                 if body_lost.done():
                     try:

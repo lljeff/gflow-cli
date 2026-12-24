@@ -18,7 +18,7 @@ gflow config set GFLOW_CLI_LLM_API_KEY           # secret: hidden prompt or --st
 ```
 
 - Precedence is unchanged; `set` validates and warns when a higher source overrides the value. Each `.env` it writes is owner-only. `GFLOW_CLI_PROFILE` and `GFLOW_CLI_TELEMETRY` go through `gflow auth use` and `gflow telemetry`.
-- `set` refuses *environment-only* keys: `GFLOW_CLI_PROJECT_NAME`, `GFLOW_CLI_AUTH_BROWSER`, `GFLOW_CLI_LOG_REQUEST_HEADERS`, `GFLOW_CLI_EXPERIMENTAL_TRANSPORTS`, and deprecated keys.
+- `set` refuses *environment-only* keys: `GFLOW_CLI_ENV_FILE`, `GFLOW_CLI_PROJECT_NAME`, `GFLOW_CLI_AUTH_BROWSER`, `GFLOW_CLI_LOG_REQUEST_HEADERS`, `GFLOW_CLI_EXPERIMENTAL_TRANSPORTS`, and deprecated keys.
 - `gflow doctor` flags an unknown `GFLOW_*` or `FLOW_CLI_*` key in a `.env` and a `GFLOW_CLI_HOME` line in `<home>/.env` (`env.unknown_keys`, exit `33`).
 
 ## Reference
@@ -59,6 +59,11 @@ auth verification, and the standalone and experimental transports still
 surface Chrome's raw error for the same cause; look for `ProcessSingleton` plus
 `(0x5)` in it. Launch failures without the access-denied code keep their existing
 classification; this is not general cross-platform permission-error detection.
+
+### `GFLOW_CLI_ENV_FILE`
+
+**What:** The `.env` file to load instead of `./.env`; `--env-file PATH` overrides it.
+**Default:** unset. **Where:** the environment only. Details: [.env loading](#env-loading).
 
 ### `GFLOW_CLI_PROFILE`
 
@@ -325,6 +330,13 @@ gflow tools run creative-director "cat in space" --json   # check "was_expanded"
 **Default:** unset — a loopback bind then serves unauthenticated requests (the local single-user posture), and startup logs `mcp.server.auth_disabled` saying so.
 **Security:** stored as a Pydantic `SecretStr` (since v0.55.0), so a `repr()`/`str()`/`model_dump_json()` of the settings object masks it by construction — on top of the existing logging-boundary redaction. Treat it like any credential: set it via `.env`/environment, never commit it.
 
+### `GFLOW_CLI_MCP_INPUT_DIRS`
+
+**What:** Directories (subdirectories included) whose files MCP tools may read as local inputs, besides `GFLOW_CLI_OUTPUT_DIR`. Details: [MCP.md § Local input files](MCP.md#local-input-files).
+**Default:** unset.
+**Accepted:** absolute paths separated by `;` on Windows and `:` elsewhere; a relative entry is refused at start-up.
+**Enforced:** always by `gflow serve` (unset means the output directory only); by `gflow mcp run` (stdio) only when set.
+
 ### `GFLOW_MCP_NO_SPEND`
 
 **What:** Registration-time gating of the credit-spending MCP tools (#496). When set, `gflow mcp run` and `gflow serve` never register `gflow_generate_image`, `gflow_generate_video`, `gflow_upscale_video`, `gflow_extend_video`, `gflow_edit_video`, `gflow_movie_run` and `gflow_generate_audio`, so a connected agent cannot even see them in `tools/list`. `gflow_upscale_image` remains available for `2k`. Requesting `4k` returns a configuration error before profile lookup (`charged: no`, `next_action: fix_input`).
@@ -332,7 +344,7 @@ gflow tools run creative-director "cat in space" --json   # check "was_expanded"
 **Accepted:** the value is lower-cased and stripped before comparison, so the falsy set `0`/`false`/`off`/`no`/`n`/`f`/empty is matched **case-insensitively** — `FALSE`, `Off` and `NO` all leave no-spend **disabled**, exactly like their lowercase forms. Any other value enables it. The falsy vocabulary deliberately matches Click's, so a value cannot mean "off" to the `--no-spend` flag and "on" to the server-side policy.
 **⚠️ Fails toward spending:** an unrecognised *falsy-looking* value is not a safety net — if you want the guarantee, set `GFLOW_MCP_NO_SPEND=1` (or pass `--no-spend`) and confirm the seven credit-spending tools are absent from `tools/list`.
 **Equivalent flag:** `gflow mcp run --no-spend` (and `gflow serve --no-spend`), which sets this variable for you. The variable is the route that covers a server you did not start yourself — e.g. one launched from an MCP client config.
-**Where:** the process environment or a `.env` file, like every setting (#1700). A variable set in the environment wins over `.env`, even when it is empty. An MCP client starts the server from a working directory it chooses, so for such a server put the line in `$GFLOW_CLI_HOME/.env`, which is read from any directory. A `.env` in the working directory still wins over it: one that sets `GFLOW_MCP_NO_SPEND=0` (or empty) turns no-spend off. The server prints `[gflow] no-spend mode: generate tools not registered` to stderr at startup whenever the mode is on, so its absence is the signal. See [MCP § Option A2](MCP.md#option-a2-read-only-server).
+**Where:** the process environment or a `.env` file, like every setting (#1700). A variable set in the environment wins over `.env`, even when it is empty. An MCP client starts the server from a working directory it chooses, so for such a server put the line in `$GFLOW_CLI_HOME/.env`, which is read from any directory. A `.env` in the working directory still wins over it: one that sets `GFLOW_MCP_NO_SPEND=0` (or empty) turns no-spend off. The server prints `[gflow] no-spend mode: generate tools not registered` to stderr at startup whenever the mode is on, so its absence is the signal. See [MCP § Option A2](MCP.md#read-only-server).
 **Note:** this is the one variable that does not carry the `GFLOW_CLI_` prefix — it is scoped to the MCP server, not the CLI.
 
 Every credit-spending tool listed above is gated, not just video: image generation is only *empirically* free ("~0 credits observed"), and no-spend is meant to be a hard guarantee.
@@ -431,9 +443,9 @@ gflow restricts the database file to your user, so do not share one database bet
 **Default:** `store`
 
 **Tool provenance:** when a prompt tool (e.g. `creative-director`) rewrites a prompt, `store`
-mode also records the submitted `expanded_prompt` and a full `metadata_json.tool` descriptor;
-`redacted` withholds the expanded prompt and reduces the descriptor to
-`{name, version, params_hash, config_hash}`. See [PROMPT_EXPANSION.md](PROMPT_EXPANSION.md).
+mode also records the submitted `expanded_prompt` and each step with its text;
+`redacted` withholds the texts and reduces each step to
+`{name, version, params_hash, config_hash, outcome}`. See [PROMPT_EXPANSION.md](PROMPT_EXPANSION.md).
 
 **Reference-resolution trade-off (v0.58.0, #529):** `redacted` also withholds the
 catalog `display_name` Flow assigns to generated images (the caption can closely
@@ -458,6 +470,8 @@ Names the Chromium-based browser gflow drives, for sign-in and for every Flow co
 not Google Chrome. Read from the process environment only (not `.env`); a value that is not an
 executable file exits 11. See [BROWSER_MODES](BROWSER_MODES.md#chrome_binary) for the details, and
 `gflow doctor`'s `env.browser_binary` for the value in effect.
+
+A launch that fails with `BrowserSandboxUnavailableError` (exit 11) needs a browser with an AppArmor profile; see [BROWSER_MODES](BROWSER_MODES.md#chrome_binary).
 
 ### `GFLOW_CLI_BROWSER_VISIBILITY`
 
@@ -628,7 +642,7 @@ per-command `--proxy` flags (the setting covers one-off runs:
 **How it works:** before each generation, gflow determines the required arm, clicks the classic↔agentic toggle as a **prerequisite**, **verifies** with a DOM re-probe, then binds — or fails fast. The required arm is also **inferred**: `-i` instructions are agentic-only, so they force `agentic` automatically (and `--ui-mode classic` + `-i` is a hard conflict, not a silent drop).
 **Why `classic`:** the agentic cohort treats aspect ratio as a soft prompt hint (portrait 9:16 can come back landscape). `classic` enforces it or fails fast instead of silently degrading.
 **Retry note:** the cohort flaps per load, so an exit-28 abort is **retryable** — a re-run often lands the wanted arm. A server experiment can pin the arm, in which case it's unreachable from the client (the abort still saves the credits).
-**Video commands:** `gflow video t2v`/`i2v` joined the policy in [#299](https://github.com/ffroliva/gflow-cli/issues/299) PR-A. The video pipeline only has a classic driver, so `auto` ≡ `classic` there: both verify the classic editor pre-submit and abort with exit 28 if it is unreachable. An env-sourced `agentic` **degrades to classic with a logged warning** (so a value set for image workflows can't hard-fail your video runs); only an explicit agentic *request* errors — the `--ui-mode agentic` flag immediately at the CLI edge (exit 2), or the MCP `ui_mode="agentic"` param with a 400 envelope — because no agentic video driver exists yet. `video r2v` and `video chain` have no flag and follow the env-only path. This policy is the labs and classic-migrated one: an account whose `flow.google.com` project is served an **agent-only** composer ([#799](https://github.com/ffroliva/gflow-cli/issues/799)) is routed to its driver before it, so supported `image t2i` / `video t2v` requests run there whatever this is set to.
+**Video commands:** `gflow video t2v`/`i2v` joined the policy in [#299](https://github.com/ffroliva/gflow-cli/issues/299) PR-A. The video pipeline only has a classic driver, so `auto` ≡ `classic` there: both verify the classic editor pre-submit and abort with exit 28 if it is unreachable. An env-sourced `agentic` **degrades to classic with a logged warning**; only an explicit agentic *request* errors — the `--ui-mode agentic` flag immediately at the CLI edge (exit 2), or the MCP `ui_mode="agentic"` param with a 400 envelope — because no agentic video driver exists yet. `video r2v` and `video chain` have no flag and follow the env-only path. This policy is the labs and classic-migrated one: an account whose `flow.google.com` project is served an **agent-only** composer ([#799](https://github.com/ffroliva/gflow-cli/issues/799)) is routed to its driver before it, so supported `image t2i` / `video t2v` requests run there whatever this is set to.
 **Supersedes:** `GFLOW_CLI_PREFER_CLASSIC` and `GFLOW_CLI_FORCE_AGENT_UI` (below).
 
 ### `GFLOW_CLI_FLOW_HOST`
@@ -639,7 +653,7 @@ per-command `--proxy` flags (the setting covers one-off runs:
 - `flow.google.com` — force the migrated composer for everything, including what it cannot serve yet (those requests then exit 36/11 instead of falling back).
 - `labs.google` — never use the migrated composer; where Flow serves `flow.google.com`, requests fail with exit 36 (kill switch).
 **Default:** `auto`
-**Scope today:** the migrated composer covers `gflow video t2v`, `video i2v` (local start/end frames and captioned image UUIDs the catalog records in the same `--project`, #1542), local-file `video r2v`, `gflow image t2i`, and `gflow image i2i` (local files or same-`--project` catalogued UUIDs, #995). Images support Nano Banana 2.1 (`nano2`, #958) / 2 Lite / Pro / 3 (`nano3`, #1922), all 14 aspect ratios (#864, #1967; nine need Flow's dropdown, else exit 11) and count 1–4; the page owns the `ogiZ0b` reCAPTCHA + submit and the response already contains completed signed image URLs. Start+end frames (`--initial-frame` + `--end-frame`) are ported for local files, in-project image UUIDs, and mixed pairs (#639, #1542). Image prompts may tag a character with `@Name` (or `--reference-entity` paired with `--reference-entity-name`; an id alone exits 36), attached through the composer's `@` picker (#723). `video extend` is ported for a single segment from a clip (one PROMPT; `-n` > 1, `--scene`/`--resume-from`, `--seed` and an `--aspect` other than the source's exit 36, and `--out-file` saves the clip Flow returns, #882; with the Omni key, measured 2026-11-08, Flow grows the source clip in place by ~4s, so that is the whole extended clip, #1184). Cross-project or un-captioned UUID frames/references (except image references sent by id: [DIRECT_TRANSPORT](DIRECT_TRANSPORT.md)), `@Name` video frames, r2v media UUIDs or media mentions, character entities on text-to-video and image-to-video, Agent instructions, Imagen 4, scenes, instructions and tools are not ported yet and fail before submit where Flow serves flow.google.com. MCP uses the same image service and queue payload, and inherits this setting from the server/daemon environment rather than per call. Local-file `video r2v` takes a character with `--reference-entity` paired with `--reference-entity-name` (#723); an id alone exits 36. `gflow character create --image` (and MCP `gflow_character_create`) builds a character from local files on this host (#639); `--face-prompt` generation is not ported to it. See [USAGE § `gflow character create`](USAGE.md#gflow-character-create).
+**Scope today:** the migrated composer covers `gflow video t2v`, `video i2v` (local start/end frames and captioned image UUIDs the catalog records in the same `--project`, #1542), local-file `video r2v`, `gflow image t2i`, and `gflow image i2i` (local files or same-`--project` catalogued UUIDs, #995). Images support Nano Banana 2.1 (`nano2`, #958) / 2 Lite / 3 (`nano3`, #1922), all 14 aspect ratios (#864, #1967; nine need Flow's dropdown, else exit 11) and count 1–4; the page owns the `ogiZ0b` reCAPTCHA + submit and the response already contains completed signed image URLs. Start+end frames (`--initial-frame` + `--end-frame`) are ported for local files, in-project image UUIDs, and mixed pairs (#639, #1542). Image prompts may tag a character with `@Name` (or `--reference-entity` paired with `--reference-entity-name`; an id alone exits 36), attached through the composer's `@` picker (#723). `video extend` is ported for a single segment from a clip (one PROMPT; `-n` > 1, `--scene`/`--resume-from`, `--seed` and an `--aspect` other than the source's exit 36, and `--out-file` saves the clip Flow returns, #882; with the Omni key, measured 2026-11-08, Flow grows the source clip in place by ~4s, so that is the whole extended clip, #1184). Cross-project or un-captioned UUID frames/references (except image references sent by id: [DIRECT_TRANSPORT](DIRECT_TRANSPORT.md)), `@Name` video frames, r2v media UUIDs or media mentions, character entities on text-to-video and image-to-video, Agent instructions, scenes, instructions and tools are not ported yet and fail before submit where Flow serves flow.google.com. MCP uses the same image service and queue payload, and inherits this setting from the server/daemon environment rather than per call. Local-file `video r2v` takes a character with `--reference-entity` paired with `--reference-entity-name` (#723); an id alone exits 36. `gflow character create --image` (and MCP `gflow_character_create`) builds a character from local files on this host (#639); `--face-prompt` generates the portrait in Flow's character editor on this host (#1587). See [USAGE § `gflow character create`](USAGE.md#gflow-character-create).
 
 ### `GFLOW_CLI_WIRE_READS`
 
@@ -654,6 +668,10 @@ per-command `--proxy` flags (the setting covers one-off runs:
 ### `GFLOW_CLI_WIRE_WRITES`
 
 `1`: `project create` skips the browser; [fallbacks](USAGE.md#sharing-one-project-across-calls) (#1798). **Default:** `0`; macOS may prompt for Keychain. **MCP:** no effect; MCP keeps the browser path.
+
+### `GFLOW_CLI_AGENT_CENTRIC_COMPOSER`
+
+`1` allows the agent-centric composer (unmeasured cost, #2109); default `0`: exit 11.
 
 ### `GFLOW_CLI_AGENT_CONFIRM`
 
@@ -757,17 +775,11 @@ For images, `--out DIR` writes flat as `<DIR>/<media_name>_<n>.png` — file pat
 
 ## .env loading
 
-`gflow-cli` (via [`pydantic-settings`](https://docs.pydantic.dev/latest/concepts/pydantic_settings/)) loads **two** `.env` files at startup: `$GFLOW_CLI_HOME/.env` (machine-wide defaults — useful for processes whose working directory is arbitrary, like the MCP server or a worker service) and a `.env` in the **current working directory** (project-local overrides). On conflicting keys the CWD file wins, for the same spelling of a key; where a key has an alias, the canonical spelling wins over the alias in either file.
+`gflow-cli` loads **two** `.env` files via [`pydantic-settings`](https://docs.pydantic.dev/latest/concepts/pydantic_settings/): `$GFLOW_CLI_HOME/.env` and either `--env-file PATH` / `GFLOW_CLI_ENV_FILE` or CWD `./.env`. Precedence: `CLI flag > env > named file (or ./.env) > <home>/.env > default`; canonical spellings beat aliases in either file. When set, `--env-file` / `GFLOW_CLI_ENV_FILE` replaces `./.env` (which is skipped), fails exit 11 if missing, a directory, unreadable, or non-UTF-8 (including `gflow config`), is targeted by `config set/unset/path --local`, and reports `origin: "env-file"` in `--show-origin --json`. Global options (`--env-file`, `--verbose`/`-v`) work before or after subcommands (except subcommands with their own `-v`/`--verbose`, like `gflow update`).
 
-The home used for the first file is resolved from the `GFLOW_CLI_HOME` env var, else a `GFLOW_CLI_HOME` entry in the CWD `.env`, else the platform default — the same home `Settings.home` reports for profiles, `config.toml`, the database, locks, incidents, and telemetry. A `GFLOW_CLI_HOME` line inside `<home>/.env` is ignored by every component and reported as having no effect by `gflow config get GFLOW_CLI_HOME` and `gflow doctor` (`env.unknown_keys`, exit 33); set the env var or the CWD `.env` (`--local`) instead. `gflow config list` (with or without `--all`) and the MCP resource `gflow://config` show the note. When upgrading an installation whose `<home>/.env` set `GFLOW_CLI_HOME=B` and whose profiles were logged in under `B`, move that setting to the environment or `./.env`, or move the contents of `B` (profiles, `config.toml`, `gflow.db`) into the home.
+Home resolves from `GFLOW_CLI_HOME` env, else the named/CWD `.env`, else the platform default (`Settings.home`). A `GFLOW_CLI_HOME` line inside `<home>/.env` is ignored (`config get`, `config list`, `gflow://config`, `gflow doctor` `env.unknown_keys`, exit 33); move it to env or the active named/CWD file (`--local`). Blank `GFLOW_CLI_HOME=`, `GFLOW_CLI_OUTPUT_DIR=`, `GFLOW_CLI_DB_PATH=`, or `GFLOW_CLI_HAR_PATH=` means unset, never CWD.
 
-An empty or blank path setting (`GFLOW_CLI_HOME=`, `GFLOW_CLI_OUTPUT_DIR=`, `GFLOW_CLI_DB_PATH=`, `GFLOW_CLI_HAR_PATH=`) means unset (its built-in default, or none for `GFLOW_CLI_HAR_PATH`), never the current working directory.
-
-Variables already set in the actual environment always beat both `.env` files. Anything explicitly passed on the CLI beats everything else.
-
-An invalid value stops every command except `gflow config` with exit 11 (`ConfigurationError`), on stderr, naming the key as written, its value (masked for a secret), the file or the environment that holds it, and the command that repairs it; `--json` prints one Problem Details object with `key` and `origin`. `gflow config` still runs so the value can be repaired. See [Troubleshooting](#troubleshooting).
-
-Use [`.env.template`](../.env.template) as your starting point:
+An invalid value stops every command except `gflow config` with exit 11 (`ConfigurationError`), naming the key, masked value, source, and repair (`--json`: Problem Details with `key` and `origin`; see [Troubleshooting](#troubleshooting)). Template: [`.env.template`](../.env.template).
 
 ```bash
 cp .env.template .env

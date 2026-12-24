@@ -20,6 +20,8 @@ from gflow_cli.api.transports import _mc_submit_observe as _obs
 from gflow_cli.api.transports._mc_clip_by_prompt import _ClipByPrompt
 from gflow_cli.api.transports._mc_common import (
     BATCHEXECUTE_GLOB,
+    DIRECT_COMMAND_CHANNEL_FRAGMENT,
+    DIRECT_COMMAND_SUBMIT_RPC,
     LISTING_RPC,
     MIGRATED_PROJECT_URL,
     MODEL_KEY,
@@ -557,6 +559,8 @@ class VideoSubmitSession:
         self._in_flight_done.set()
         self.clicked_at = 0.0
         self.lost: dict[str, str] = {}
+        self.direct_command_seen = False
+        self.agent_send_seen = False
         ids = (
             cfg.expect_media_id,
             cfg.expect_end_media_id,
@@ -589,6 +593,14 @@ class VideoSubmitSession:
     def on_request(self, request: Any) -> None:
         url = str(getattr(request, "url", ""))
         if "batchexecute" not in url:
+            if (
+                DIRECT_COMMAND_SUBMIT_RPC in self.cfg.submit_rpcs
+                and DIRECT_COMMAND_CHANNEL_FRAGMENT in url
+                and str(getattr(request, "method", "POST")).upper() != "GET"
+            ):
+                self.direct_command_seen = True
+                self.agent_send_seen = True
+                self.submit_left.set()
             return
         body = request_body(request)
         rpcids = _sent_rpcids(url, body)
@@ -604,6 +616,8 @@ class VideoSubmitSession:
                     return
         self.rpc_log.note_unwatched(body, self.cfg.submit_rpcs)
         if submits:
+            if DIRECT_COMMAND_SUBMIT_RPC in submits:
+                self.direct_command_seen = True
             self._record_submits(request, body, submits)
 
     def _record_submits(self, request: Any, body: str, submits: Sequence[str]) -> None:
@@ -635,20 +649,23 @@ class VideoSubmitSession:
         """A multi-clip run lets one submit out, carrying every clip (#1948)."""
         if not submits or not self.cfg.multi or self.cfg.entry_counter is None:
             return None, None
-        n = self.cfg.entry_counter(submits, body)
+        billed = [rpc for rpc in submits if rpc != DIRECT_COMMAND_SUBMIT_RPC]
+        if not billed:
+            return None, None
+        n = self.cfg.entry_counter(billed, body)
         if n != self.cfg.expected_count:
             problem = (
-                f"migrated host: {submits[0]} submit carries {n} entries; --count "
+                f"migrated host: {billed[0]} submit carries {n} entries; --count "
                 f"{self.cfg.expected_count} needs all of them in one submit — refused"
             )
         elif self.submit_left.is_set() or self.submit_refused.is_set():
             problem = (
-                f"migrated host: a {submits[0]} submit of this run was already sent or "
+                f"migrated host: a {billed[0]} submit of this run was already sent or "
                 "refused — refused"
             )
         else:
             return None, None
-        return problem, submits[0]
+        return problem, billed[0]
 
     # The guard judges a submit BEFORE it leaves the browser (#1178): on_request only sees one
     # already on its way to Flow, which bills it. On a guarded run on_request therefore only
@@ -739,7 +756,7 @@ class VideoSubmitSession:
             log.warning("migrated.video_recovery_ambiguous", rpc=rid, media_ids=ids)
             self.submitted.set_exception(
                 _outcome_unknown(
-                    f"migrated host: the {self.lost['rpc']} submit reply body was lost and "
+                    "migrated host: no usable submit reply and "
                     f"{len(matches)} clips carry this run's upload ({ids})"
                 )
             )
@@ -956,6 +973,10 @@ class VideoSubmitSession:
                 self._handle_multi_frame(rid, payload, sent=sent, frame_idx=frame_idx)
 
     def _handle_single_frame(self, rid: str, payload: Any) -> bool:
+        if rid == DIRECT_COMMAND_SUBMIT_RPC and rid in self.cfg.submit_rpcs:
+            self.direct_command_seen = True
+            if payload is None:
+                return True
         if rid in self.cfg.submit_rpcs and not self.submitted.done():
             try:
                 rec = generation_record(rid, payload)
@@ -972,22 +993,36 @@ class VideoSubmitSession:
             )
             self.submitted.set_result(rec)
             self.status_watch.settle(rec)
-        elif rid in STATUS_RPCS and self.lost and not self.workflow and not self.submitted.done():
+        elif (
+            rid in STATUS_RPCS
+            and self._reply_missing()
+            and not self.workflow
+            and not self.submitted.done()
+        ):
             if self.by_prompt is not None:
                 self._note_poll(rid, payload)
             else:
                 self._adopt_single(rid, payload)
-        elif rid in STATUS_RPCS and self.workflow:
+        elif (
+            rid in STATUS_RPCS or (rid == DIRECT_COMMAND_SUBMIT_RPC and rid in self.cfg.submit_rpcs)
+        ) and self.workflow:
             self.status_watch.note_frame(rid, payload)
         return True
 
+    def _reply_missing(self) -> bool:
+        """The submit left but its reply may never come: lost, or an agent channel send. A
+        ``bOKtO`` record fetch alone does not count: a classic page makes those too."""
+        return bool(self.lost) or self.agent_send_seen
+
     def _can_adopt_more(self) -> bool:
         """A lost reply can still be recovered by id: fewer clips are known than were asked for."""
-        return bool(self.lost and self.cfg.adopt_ids) and (
+        return bool((self.lost or self.direct_command_seen) and self.cfg.adopt_ids) and (
             len(self.multi_watch.ordered) < self.cfg.expected_count
         )
 
     def _accept_submit_reply(self, rid: str, payload: Any, *, sent: Any, frame_idx: int) -> None:
+        if rid == DIRECT_COMMAND_SUBMIT_RPC and payload is None:
+            return
         try:
             recs = generation_records(rid, payload)
         except WireFormatError as exc:
@@ -998,8 +1033,16 @@ class VideoSubmitSession:
         self._accept_multi_records(rid, recs, order_base=(post_seq, frame_idx), from_listing=False)
 
     def _handle_multi_frame(self, rid: str, payload: Any, *, sent: Any, frame_idx: int) -> None:
+        if rid == DIRECT_COMMAND_SUBMIT_RPC and rid in self.cfg.submit_rpcs:
+            self.direct_command_seen = True
         if rid in self.cfg.submit_rpcs and len(self.multi_watch.ordered) < self.cfg.expected_count:
             self._accept_submit_reply(rid, payload, sent=sent, frame_idx=frame_idx)
+        elif (
+            rid == DIRECT_COMMAND_SUBMIT_RPC
+            and rid in self.cfg.submit_rpcs
+            and self.multi_watch.by_wf
+        ):
+            self.multi_watch.note_frame(rid, payload)
         elif rid in STATUS_RPCS:
             if self._can_adopt_more() and (adopted := self._adopt_many(rid, payload)):
                 self.adopt_seq += 1
@@ -1020,9 +1063,7 @@ class VideoSubmitSession:
         if self.pending_aborts:
             _obs._unconfirmed(self.route_error)
 
-    async def _await_single(
-        self, *, closed: asyncio.Future[None], deadline: float
-    ) -> GenerationRecord:
+    async def _await_single(self, *, closed: _obs.Ended, deadline: float) -> GenerationRecord:
         composer = self.cfg.composer
         page = self.cfg.page
         budget = min(self.cfg.reply_budget_s, self.cfg.poll_timeout_s)
@@ -1042,7 +1083,12 @@ class VideoSubmitSession:
                 self.submit_refused,
             )
         refused = _obs._refused(self.route_error, self.submit_left)
-        if self.lost and not self.submitted.done() and not refused and self.cfg.project_id:
+        if (
+            self._reply_missing()
+            and not self.submitted.done()
+            and not refused
+            and self.cfg.project_id
+        ):
             listing = await composer._read_listing(
                 page,
                 self.cfg.project_id,
@@ -1052,7 +1098,7 @@ class VideoSubmitSession:
                 self._decide_by_prompt(listing)
             elif listing is not None and not self.submitted.done():
                 self._adopt_single(LISTING_RPC, listing)
-        if self.lost and not self.submitted.done() and not refused:
+        if self._reply_missing() and not self.submitted.done() and not refused:
             await _obs._wait_for_outcome(
                 {self.submitted, closed},
                 self.route_error,
@@ -1061,6 +1107,14 @@ class VideoSubmitSession:
                 self.submit_refused,
             )
         await self._finalize_pending_aborts()
+        if self.lost and not self.submitted.done() and closed.done() and closed.result():
+            # #2168: the body was lost after the composer's error row was stored. The run may
+            # be billed, as when the watch sees the loss first: wait again without the row.
+            # shortcut: the second pass reads the listing again, may end up to one reply
+            # budget past the deadline, and does not see a page that closed before it;
+            # pass those in if a late loss is ever measured.
+            with _obs._closed_after_click(page) as unwatched:
+                return await self._await_single(closed=unwatched, deadline=deadline)
         await _obs._raise_if_ended(
             self.route_error, self.verdicts, self.submit_left, closed, (self.submitted,)
         )
@@ -1083,7 +1137,8 @@ class VideoSubmitSession:
             )
         raise _outcome_unknown(
             f"migrated host: no {'/'.join(self.cfg.submit_rpcs)} reply within "
-            f"{budget:.0f}s of clicking submit (rpcs seen: {self.rpc_log.describe()})"
+            f"{self.cfg.poll_timeout_s if self.agent_send_seen else budget:.0f}s of clicking "
+            f"submit (rpcs seen: {self.rpc_log.describe()})"
         )
 
     async def _finish_single(
@@ -1129,7 +1184,7 @@ class VideoSubmitSession:
         )
         return [final]
 
-    async def _await_partial_grace(self, *, closed: asyncio.Future[None], deadline: float) -> None:
+    async def _await_partial_grace(self, *, closed: _obs.Ended, deadline: float) -> None:
         if (
             not self.partial_seen.done()
             or self.all_registered.done()
@@ -1148,9 +1203,7 @@ class VideoSubmitSession:
             )
         await self._await_in_flight_submits(closed=closed, deadline=deadline)
 
-    async def _await_in_flight_submits(
-        self, *, closed: asyncio.Future[None], deadline: float
-    ) -> None:
+    async def _await_in_flight_submits(self, *, closed: _obs.Ended, deadline: float) -> None:
         if (
             not self.in_flight_submits
             or self.all_registered.done()
@@ -1173,9 +1226,7 @@ class VideoSubmitSession:
         finally:
             drained.cancel()
 
-    async def _await_multi(
-        self, *, closed: asyncio.Future[None], deadline: float
-    ) -> list[GenerationRecord]:
+    async def _await_multi(self, *, closed: _obs.Ended, deadline: float) -> list[GenerationRecord]:
         budget = min(self.cfg.reply_budget_s, max(0.0, deadline - time.monotonic()))
         await _obs._wait_for_outcome(
             {self.all_registered, self.partial_seen, self.multi_refusal, closed},
@@ -1198,9 +1249,9 @@ class VideoSubmitSession:
         await _drain_started_tasks(self.started_tasks)
         return [e.initial for e in self.multi_watch.ordered]
 
-    async def _recover_lost_multi(self, *, closed: asyncio.Future[None], deadline: float) -> None:
+    async def _recover_lost_multi(self, *, closed: _obs.Ended, deadline: float) -> None:
         if (
-            not self.lost
+            not (self.lost or self.direct_command_seen)
             or not self.cfg.adopt_ids
             or self.all_registered.done()
             or self.multi_refusal.done()
@@ -1215,7 +1266,11 @@ class VideoSubmitSession:
                 )
                 if listing is not None and len(self.multi_watch.ordered) < self.cfg.expected_count:
                     self._adopt_from_listing(listing)
-        if not self.multi_watch.ordered and not _obs._refused(self.route_error, self.submit_left):
+        if (
+            (self.lost or self.direct_command_seen)
+            and not self.multi_watch.ordered
+            and not _obs._refused(self.route_error, self.submit_left)
+        ):
             remaining = max(0.0, deadline - time.monotonic())
             if remaining > 0:
                 await _obs._wait_for_outcome(
@@ -1259,7 +1314,7 @@ class VideoSubmitSession:
                 project_id=self.cfg.project_id,
                 deadline=deadline,
                 adopt_listing=self._adopt_from_listing
-                if (self.lost and self.cfg.adopt_ids)
+                if ((self.lost or self.direct_command_seen) and self.cfg.adopt_ids)
                 else None,
                 needs_more=self._can_adopt_more,
                 pending_started=self.started_tasks,
@@ -1343,7 +1398,9 @@ class VideoSubmitSession:
                     log.info("migrated.submit_clicked", expected_count=cfg.expected_count)
                     await self._await_multi(closed=closed, deadline=deadline)
                 return await self._finish_multi(deadline=deadline)
-            with _obs._closed_after_click(page, cfg.before_click) as closed:
+            async with _obs._closed_or_composer_error(
+                page, cfg.before_click, lambda: bool(self.lost)
+            ) as closed:
                 await composer._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
                 log.info("migrated.submit_clicked")
                 first = await self._await_single(closed=closed, deadline=deadline)

@@ -121,8 +121,9 @@ VIDEO_RESOLUTION_ENUMS: dict[int, str] = {4: "360p"}
 #: by decision, unmeasured, unless a credit cap needs the menu's quote.
 DIRECT_UPSCALE_SCALES = frozenset({"4k", "1080p", "720p", "270p"})
 #: Image upscale scales sent over direct HTTP (``SPrCad``) on flow.google.com. 2K was
-#: measured (spike 2026-12-08); 4K (Ultra only) goes direct by decision, unmeasured.
-DIRECT_IMAGE_UPSCALE_SCALES = frozenset({"2k", "4k"})
+#: measured (spike 2026-12-08); 4K and 8K (Ultra only; 8K is offered for Nano Banana 3 images)
+#: were each measured once on 2026-12-09 on a contributor's Ultra account, at 0 credits.
+DIRECT_IMAGE_UPSCALE_SCALES = frozenset({"2k", "4k", "8k"})
 #: Most image references one direct ``ogiZ0b`` carries: 2, 3 and 4 were measured with nano2,
 #: portrait and count 1 only, from this project, another one, and both (#1906).
 DIRECT_MAX_IMAGE_REFS = 4
@@ -146,7 +147,7 @@ def direct_can_serve(request: GenerateImageRequest) -> bool:
     image outside the project, #933/#1906) or one named character (count 1-4), or
     2 to ``DIRECT_MAX_IMAGE_REFS`` distinct references (portrait, count 1).
     HARBOR_SEAL, GEM_PIX_2, and BELUGA_THINKING_MED: portrait, count 1, with at
-    most one reference, from another project (#1906, #1922).
+    most one reference, from another project or uncaptioned (#1906, #1922, #2111).
     """
     return (
         request.model in IMAGE_WIRE_MODELS
@@ -157,6 +158,9 @@ def direct_can_serve(request: GenerateImageRequest) -> bool:
         and not request.ref_paths
         and not request.instructions
         and request.thinking_level is None
+        # The pane's resolution radio rode the wire as Z9cAtf entry[17] on a UI run (#1985);
+        # whether a direct body accepts it is NOT MEASURED, so an explicit one goes via the UI.
+        and request.resolution is None
         and "@" not in request.prompt
         and request.ui_mode is not UiMode.AGENTIC
     )
@@ -168,8 +172,10 @@ def _model_shape_measured(request: GenerateImageRequest) -> bool:
     return (
         request.aspect is ImageAspect.PORTRAIT
         and request.count == 1
-        # one image from another project, measured (#1906); an in-project one was not
-        and all(not ref.in_project for ref in request.refs)
+        # One image from another project (#1906) or an uncaptioned one of this project
+        # (measured with nano2-lite and nano3, #2111); a captioned one keeps the composer.
+        # nano-pro is unmeasured: the composer refuses that ref, so direct is its only route.
+        and not any(ref.in_project and ref.display_name for ref in request.refs)
         and len(request.refs) <= 1
         and not request.reference_entities
         and not request.reference_entity_names
